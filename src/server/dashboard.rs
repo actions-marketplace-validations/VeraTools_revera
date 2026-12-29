@@ -52,6 +52,9 @@ pub struct Preferences {
     pub revoked_owner_ids: BTreeSet<u64>,
     pub default_trigger: Trigger,
     pub default_mode: Mode,
+    /// Model preset for reviews that don't name one; `None` uses `models`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub default_preset: Option<String>,
     pub repos: BTreeMap<String, RepoPreference>,
     pub review_drafts: bool,
     pub index_on_push: bool,
@@ -65,6 +68,9 @@ pub struct Preferences {
 pub struct RepoPreference {
     pub trigger: Option<Trigger>,
     pub mode: Option<Mode>,
+    /// `None` uses the server's default preset.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub preset: Option<String>,
     pub fixes: Option<super::fixes::Override>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub guidance: Option<crate::config::GuidanceMode>,
@@ -77,6 +83,7 @@ pub struct RepoPreference {
 struct RepoPreferenceFile {
     trigger: Option<Trigger>,
     mode: Option<Mode>,
+    preset: Option<String>,
     enabled: Option<bool>,
     fixes: Option<super::fixes::Override>,
     guidance: Option<crate::config::GuidanceMode>,
@@ -90,6 +97,7 @@ impl From<RepoPreferenceFile> for RepoPreference {
                 .trigger
                 .or_else(|| (file.enabled == Some(false)).then_some(Trigger::Off)),
             mode: file.mode,
+            preset: file.preset,
             fixes: file.fixes,
             guidance: file.guidance,
             notes: file
@@ -110,6 +118,7 @@ struct PreferencesFile {
     revoked_owner_ids: BTreeSet<u64>,
     default_trigger: Option<Trigger>,
     default_mode: Mode,
+    default_preset: Option<String>,
     default_enabled: Option<bool>,
     repos: BTreeMap<String, RepoPreference>,
     review_drafts: bool,
@@ -135,6 +144,7 @@ impl From<PreferencesFile> for Preferences {
                 }
             }),
             default_mode: file.default_mode,
+            default_preset: file.default_preset,
             repos: file.repos,
             review_drafts: file.review_drafts,
             index_on_push: file.index_on_push,
@@ -157,6 +167,7 @@ impl Default for Preferences {
             revoked_owner_ids: BTreeSet::new(),
             default_trigger: Trigger::Mention,
             default_mode: Mode::Standard,
+            default_preset: None,
             repos: BTreeMap::new(),
             review_drafts: false,
             index_on_push: false,
@@ -297,6 +308,13 @@ pub struct CheckRecovery {
 }
 
 #[derive(Clone, Serialize, Deserialize)]
+pub struct CheckCreating {
+    pub repo: Repo,
+    pub head_sha: String,
+    pub pr: u64,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
 pub struct JobSummary {
     #[serde(default)]
     pub source: super::events::Source,
@@ -311,6 +329,10 @@ pub struct JobSummary {
     /// Persisted by `persist_job`, but never included in dashboard responses.
     #[serde(default, skip_serializing)]
     pub check: Option<CheckRecovery>,
+    /// Persisted before `POST /check-runs` so a crash before recording `check.id`
+    /// can still find and cancel the orphaned check run on restart.
+    #[serde(default, skip_serializing)]
+    pub check_creating: Option<CheckCreating>,
     pub id: String,
     pub kind: String,
     pub repo: String,
@@ -325,6 +347,8 @@ pub struct JobSummary {
     pub trigger: String,
     #[serde(default)]
     pub mode: Mode,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preset: Option<String>,
     pub status: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,
@@ -358,6 +382,7 @@ impl JobSummary {
         };
         Self {
             check: None,
+            check_creating: None,
             source: job.repo.source(),
             publication: job.publication(),
             repo_id: Some(job.repo.id),
@@ -378,10 +403,11 @@ impl JobSummary {
             head_sha,
             trigger: job.trigger.clone(),
             mode: job.mode,
+            preset: job.preset.clone(),
             status: "queued".into(),
             reason: None,
             findings: FindingCounts::default(),
-            queued_at: chrono::Utc::now().to_rfc3339(),
+            queued_at: crate::timeutil::now_rfc3339(),
             started_at: None,
             finished_at: None,
             duration_ms: None,
@@ -396,21 +422,17 @@ impl JobSummary {
     pub fn set_state(&mut self, status: &str, reason: Option<String>) {
         self.status = status.into();
         self.reason = reason;
-        let now = chrono::Utc::now();
+        let now = crate::timeutil::now_utc();
         if status == "running" {
-            self.started_at = Some(now.to_rfc3339());
+            self.started_at = Some(crate::timeutil::format_rfc3339(now));
         }
         if self.terminal() {
-            self.finished_at = Some(now.to_rfc3339());
+            self.finished_at = Some(crate::timeutil::format_rfc3339(now));
             self.duration_ms = self
                 .started_at
                 .as_ref()
-                .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
-                .map(|start| {
-                    (now - start.with_timezone(&chrono::Utc))
-                        .num_milliseconds()
-                        .max(0) as u64
-                });
+                .and_then(|s| crate::timeutil::parse_rfc3339(s))
+                .map(|start| (now - start).whole_milliseconds().max(0) as u64);
         }
     }
 }
@@ -473,8 +495,10 @@ impl Dashboard {
         let bootstrap_used =
             data.join("bootstrap-admin").exists() || !preferences.admins.is_empty();
         let secrets: BTreeMap<String, String> = read_json(data, "secrets.json")?;
-        for value in secrets.values() {
-            crate::redact::register(value);
+        for (name, value) in &secrets {
+            if !is_reserved_env_name(name) {
+                crate::redact::register(value);
+            }
         }
         let inventory: Option<Inventory> = read_json(data, "inventory.json")?;
         let inventory = inventory.unwrap_or_else(|| Inventory {
@@ -501,6 +525,12 @@ impl Dashboard {
                     job.set_state("cancelled", Some("server restarted".into()));
                     persist_job(data, &job)?;
                 }
+                let playbook_snapshot = entry.path().join("playbook");
+                if std::fs::symlink_metadata(&playbook_snapshot)
+                    .is_ok_and(|meta| meta.file_type().is_dir())
+                {
+                    let _ = std::fs::remove_dir_all(&playbook_snapshot);
+                }
                 jobs.insert(job.id.clone(), job);
             }
         }
@@ -519,10 +549,9 @@ impl Dashboard {
         })
     }
     pub fn env(&self, name: &str) -> Option<String> {
-        let value = self
-            .secrets
-            .get(name)
-            .cloned()
+        let value = (!is_reserved_env_name(name))
+            .then(|| self.secrets.get(name).cloned())
+            .flatten()
             .or_else(|| std::env::var(name).ok());
         if let Some(value) = &value {
             crate::redact::register(value);
@@ -532,13 +561,61 @@ impl Dashboard {
     pub fn parse(&self, yaml: &str) -> Result<crate::config::Config> {
         crate::config::Config::parse_with_env(yaml, "server config", &|name| self.env(name))
     }
-    pub fn validate(&self, yaml: &str) -> Result<crate::config::Config> {
+    /// The server configuration with its default model preset applied.
+    pub fn parse_active(&self, yaml: &str) -> Result<crate::config::Config> {
+        let mut config = self.parse(yaml)?;
+        if let Some(preset) = self.active_preset(&config) {
+            config.apply_model_preset(&preset)?;
+        }
+        Ok(config)
+    }
+    /// Checks a configuration before saving it, including every model preset, so
+    /// a preset cannot fail for the first time in the middle of a review.
+    pub fn validate_all(&self, yaml: &str) -> Result<()> {
+        self.validate(yaml)?;
         let config = self.parse(yaml)?;
         config.check_trust(true)?;
-        config.check_publication(crate::config::PublishMode::Comment)?;
+        self.check_credentials(&config)?;
+        for name in config.model_presets.keys() {
+            let mut preset = config.clone();
+            preset.apply_model_preset(name)?;
+            self.check_credentials(&preset)
+                .with_context(|| format!("model preset {name:?}"))?;
+        }
+        Ok(())
+    }
+    fn check_credentials(&self, config: &crate::config::Config) -> Result<()> {
         config.validate_for_with_env(config.review.strategy, &|name| {
             self.env(name).is_some_and(|v| !v.trim().is_empty())
-        })?;
+        })
+    }
+    /// The default preset, or `None` when the configuration no longer has it.
+    pub fn active_preset(&self, config: &crate::config::Config) -> Option<String> {
+        self.preferences
+            .default_preset
+            .clone()
+            .filter(|name| config.model_presets.contains_key(name))
+    }
+    /// The preset for a repository's reviews: its own, or the default when it has
+    /// none or the configuration no longer has it.
+    pub fn repo_preset(&self, config: &crate::config::Config, repo: &str) -> Option<String> {
+        match self
+            .preferences
+            .repos
+            .get(repo)
+            .and_then(|repo| repo.preset.as_deref())
+        {
+            Some(crate::config::PRIMARY_MODELS) => None,
+            Some(name) if config.model_presets.contains_key(name) => Some(name.to_owned()),
+            _ => self.active_preset(config),
+        }
+    }
+    /// The configuration reviews use by default, checked for readiness.
+    pub fn validate(&self, yaml: &str) -> Result<crate::config::Config> {
+        let config = self.parse_active(yaml)?;
+        config.check_trust(true)?;
+        config.check_publication(crate::config::PublishMode::Comment)?;
+        self.check_credentials(&config)?;
         Ok(config)
     }
     pub fn sync_health(&mut self, data: &Path, yaml: Option<&str>, key: &[u8]) -> Result<()> {
@@ -563,6 +640,9 @@ impl Dashboard {
         let mut mac = Hmac::<Sha256>::new_from_slice(key).expect("HMAC accepts any key");
         mac.update(b"revera-probe-health-v1\0");
         mac.update(&serde_json::to_vec(&(yaml, referenced))?);
+        if let Some(preset) = &self.preferences.default_preset {
+            mac.update(preset.as_bytes());
+        }
         let fingerprint = hex::encode(mac.finalize().into_bytes());
         if self.health_key != fingerprint {
             self.health.clear();
@@ -577,7 +657,7 @@ impl Dashboard {
         crate::redact::json(&mut value);
         crate::fsutil::write_atomic_in(data, "health.json", &serde_json::to_vec_pretty(&value)?)
     }
-    pub fn index_retry_at(&self, repo: &str) -> Option<chrono::DateTime<chrono::Utc>> {
+    pub fn index_retry_at(&self, repo: &str) -> Option<crate::timeutil::OffsetDateTime> {
         let mut history: Vec<_> = self
             .jobs
             .values()
@@ -597,15 +677,17 @@ impl Dashboard {
             }
         }
         let latest = latest?;
-        let finished = chrono::DateTime::parse_from_rfc3339(latest.finished_at.as_deref()?)
-            .ok()?
-            .with_timezone(&chrono::Utc);
+        let finished = crate::timeutil::parse_rfc3339(latest.finished_at.as_deref()?)?;
         let minutes = (1..failures).fold(10, |delay, _| (delay * 2).min(24 * 60));
-        Some(finished + chrono::Duration::minutes(minutes))
+        Some(finished + crate::timeutil::Duration::minutes(minutes))
     }
     pub fn unconfigured_reviews(&self, repo: &str) -> BTreeSet<u64> {
         let mut latest = BTreeMap::<u64, &JobSummary>::new();
-        for job in self.jobs.values().filter(|job| job.repo == repo) {
+        for job in self
+            .jobs
+            .values()
+            .filter(|job| job.source == super::events::Source::Installed && job.repo == repo)
+        {
             if let Some(number) = job.pr {
                 let previous = latest.entry(number).or_insert(job);
                 if (&job.queued_at, &job.id) > (&previous.queued_at, &previous.id) {
@@ -623,10 +705,13 @@ impl Dashboard {
             .collect()
     }
     pub fn referenced(yaml: &str) -> Vec<String> {
-        let regex = regex::Regex::new(
-            r#"\$\{([A-Za-z_][A-Za-z0-9_]*)\}|api_key_env\s*:\s*["']?([A-Za-z_][A-Za-z0-9_]*)"#,
-        )
-        .unwrap();
+        static REGEX: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+        let regex = REGEX.get_or_init(|| {
+            regex::Regex::new(
+                r#"\$\{([A-Za-z_][A-Za-z0-9_]*)\}|api_key_env\s*:\s*["']?([A-Za-z_][A-Za-z0-9_]*)"#,
+            )
+            .unwrap()
+        });
         regex
             .captures_iter(yaml)
             .filter_map(|c| c.get(1).or_else(|| c.get(2)))
@@ -677,9 +762,17 @@ impl Dashboard {
         }
         let mut preferences = self.preferences.clone();
         preferences.admins.push(login.into());
-        crate::fsutil::write_secret_atomic(data, "bootstrap-admin", login.as_bytes())?;
-        self.bootstrap_used = true;
+        // Write settings.json before bootstrap-admin so a disk failure cannot
+        // mark bootstrap consumed while leaving the admin list empty. Roll back
+        // settings.json if the marker write fails so memory and disk stay in sync.
         write_preferences(data, &preferences)?;
+        if let Err(error) =
+            crate::fsutil::write_secret_atomic(data, "bootstrap-admin", login.as_bytes())
+        {
+            let _ = write_preferences(data, &self.preferences);
+            return Err(error);
+        }
+        self.bootstrap_used = true;
         self.preferences = preferences;
         Ok(())
     }
@@ -724,8 +817,45 @@ pub fn write_preferences(data: &Path, preferences: &Preferences) -> Result<()> {
     )
 }
 
+pub fn is_reserved_env_name(name: &str) -> bool {
+    let upper = name.to_ascii_uppercase();
+    matches!(
+        upper.as_str(),
+        "GH_TOKEN"
+            | "PATH"
+            | "HOME"
+            | "USER"
+            | "SHELL"
+            | "TMPDIR"
+            | "IFS"
+            | "ENV"
+            | "BASH_ENV"
+            | "SHELLOPTS"
+            | "PS4"
+            | "LD_PRELOAD"
+            | "LD_LIBRARY_PATH"
+            | "LD_AUDIT"
+            | "SSH_ASKPASS"
+            | "SSH_AUTH_SOCK"
+            | "HTTP_PROXY"
+            | "HTTPS_PROXY"
+            | "ALL_PROXY"
+            | "NO_PROXY"
+            | "SSL_CERT_FILE"
+            | "SSL_CERT_DIR"
+            | "CURL_CA_BUNDLE"
+            | "REVERA_VERA_HOME"
+    ) || upper.starts_with("GIT_")
+        || upper.starts_with("DYLD_")
+        || upper.starts_with("LD_")
+}
+
 pub fn secret_name(name: &str, token_env: &str) -> Result<()> {
-    crate::config::check_credential_env("secret", name, token_env)
+    crate::config::check_credential_env("secret", name, token_env)?;
+    if is_reserved_env_name(name) {
+        bail!("secret: {name} is a reserved process environment variable");
+    }
+    Ok(())
 }
 
 pub fn job_dir(data: &Path, id: &str) -> Result<std::path::PathBuf> {
@@ -741,8 +871,22 @@ pub fn persist_job(data: &Path, summary: &JobSummary) -> Result<()> {
     if let Some(check) = &summary.check {
         value["check"] = serde_json::to_value(check)?;
     }
+    if let Some(check_creating) = &summary.check_creating {
+        value["check_creating"] = serde_json::to_value(check_creating)?;
+    }
     crate::redact::json(&mut value);
     crate::fsutil::write_atomic_in(&dir, "meta.json", &serde_json::to_vec_pretty(&value)?)
+}
+
+fn check_gone(error: &anyhow::Error) -> bool {
+    error
+        .downcast_ref::<super::app::ApiStatus>()
+        .is_some_and(|status| {
+            matches!(
+                status.0,
+                reqwest::StatusCode::NOT_FOUND | reqwest::StatusCode::GONE
+            )
+        })
 }
 
 impl Server {
@@ -758,58 +902,87 @@ impl Server {
             .map(|job| job.id.clone())
             .collect();
         drop(queue);
-        let jobs: Vec<_> = self
-            .dashboard
-            .lock()
-            .await
-            .jobs
-            .values()
-            .filter(|job| {
-                job.source == super::events::Source::Installed
-                    && !active.contains(&job.id)
-                    && job
-                        .check
-                        .as_ref()
-                        .is_some_and(|check| check.pending && check.repo.installation.is_some())
-            })
-            .cloned()
-            .collect();
+        let jobs: Vec<_> =
+            self.dashboard
+                .lock()
+                .await
+                .jobs
+                .values()
+                .filter(|job| {
+                    job.source == super::events::Source::Installed
+                        && !active.contains(&job.id)
+                        && (job.check.as_ref().is_some_and(|check| {
+                            check.pending && check.repo.installation.is_some()
+                        }) || job
+                            .check_creating
+                            .as_ref()
+                            .is_some_and(|creating| creating.repo.installation.is_some()))
+                })
+                .cloned()
+                .collect();
         for job in jobs {
-            let check = job.check.as_ref().unwrap();
+            if let Err(error) = self.recover_one_check(&app, &job).await {
+                tracing::warn!(
+                    "orphan check recovery for job {}: {}",
+                    job.id,
+                    crate::redact::diagnostic(&format!("{error:#}"))
+                );
+            }
+        }
+        Ok(())
+    }
+
+    async fn recover_one_check(&self, app: &super::app::App, job: &JobSummary) -> Result<()> {
+        if let Some(check) = &job.check
+            && check.pending
+        {
             let owner = check.repo.full_name.split('/').next().unwrap_or("");
-            let inventory = self.installations.lock().await;
-            let inaccessible = !inventory.install_url.is_empty()
-                && !inventory
-                    .installations
-                    .iter()
-                    .any(|i| i.id == check.repo.installation && i.allowed && !i.suspended);
-            drop(inventory);
-            if inaccessible || !self.allowed_owner(&app, owner).await {
+            let inaccessible = self.check_installation_inaccessible(&check.repo).await;
+            if inaccessible || !self.allowed_owner(app, owner).await {
                 let queue = self.queue.lock().await;
                 if !queue.active_id(&job.id) {
+                    drop(queue);
                     self.clear_check(&job.id, check.id).await?;
                 }
-                continue;
+                return Ok(());
             }
-            let token = self
+            let token = match self
                 .api
                 .installation_token(
-                    &app,
+                    app,
                     check.repo.installation_id()?,
                     Some(check.repo.id),
                     super::app::Permissions::Checks,
                 )
-                .await?;
+                .await
+            {
+                Ok(token) => token,
+                Err(error) if check_gone(&error) => {
+                    if !self.queue.lock().await.active_id(&job.id) {
+                        self.clear_check(&job.id, check.id).await?;
+                    }
+                    return Ok(());
+                }
+                Err(error) => return Err(error),
+            };
             let path = format!("/repos/{}/check-runs/{}", check.repo.full_name, check.id);
-            let current = self
+            let current = match self
                 .api
                 .request(reqwest::Method::GET, &path, &token, None)
-                .await?;
-            // The candidate snapshot predates network waits. Hold the queue
-            // lock through cancellation so a newly active job keeps its check.
-            let queue = self.queue.lock().await;
-            if queue.active_id(&job.id) {
-                continue;
+                .await
+            {
+                Ok(current) => current,
+                Err(error) if check_gone(&error) => {
+                    if !self.queue.lock().await.active_id(&job.id) {
+                        self.clear_check(&job.id, check.id).await?;
+                    }
+                    return Ok(());
+                }
+                Err(error) => return Err(error),
+            };
+            // Re-check inactivity without holding the queue lock across network I/O.
+            if self.queue.lock().await.active_id(&job.id) {
+                return Ok(());
             }
             let pending = self
                 .dashboard
@@ -823,25 +996,125 @@ impl Server {
                         .is_some_and(|live| live.id == check.id && live.pending)
                 });
             if !pending {
-                continue;
+                return Ok(());
             }
             if current["status"].as_str() != Some("completed") {
-                self.api
+                match self
+                    .api
                     .request(
                         reqwest::Method::PATCH,
                         &path,
                         &token,
                         Some(json!({
                             "status": "completed", "conclusion": "cancelled",
-                            "completed_at": chrono::Utc::now().to_rfc3339(),
+                            "completed_at": crate::timeutil::now_rfc3339(),
                             "output": {"title": "Review cancelled", "summary": "server restarted"}
                         })),
                     )
-                    .await?;
+                    .await
+                {
+                    Ok(_) => {}
+                    Err(error) if check_gone(&error) => {}
+                    Err(error) => return Err(error),
+                }
             }
-            self.clear_check(&job.id, check.id).await?;
+            if !self.queue.lock().await.active_id(&job.id) {
+                self.clear_check(&job.id, check.id).await?;
+            }
+            return Ok(());
+        }
+        if let Some(creating) = &job.check_creating {
+            let owner = creating.repo.full_name.split('/').next().unwrap_or("");
+            let inaccessible = self.check_installation_inaccessible(&creating.repo).await;
+            if inaccessible || !self.allowed_owner(app, owner).await {
+                if !self.queue.lock().await.active_id(&job.id) {
+                    self.clear_check_creating(&job.id).await?;
+                }
+                return Ok(());
+            }
+            let token = match self
+                .api
+                .installation_token(
+                    app,
+                    creating.repo.installation_id()?,
+                    Some(creating.repo.id),
+                    super::app::Permissions::Checks,
+                )
+                .await
+            {
+                Ok(token) => token,
+                Err(error) if check_gone(&error) => {
+                    if !self.queue.lock().await.active_id(&job.id) {
+                        self.clear_check_creating(&job.id).await?;
+                    }
+                    return Ok(());
+                }
+                Err(error) => return Err(error),
+            };
+            let list_path = format!(
+                "/repos/{}/commits/{}/check-runs?check_name=Revera&filter=all",
+                creating.repo.full_name, creating.head_sha
+            );
+            let runs = match self.api.list(&list_path, &token, Some("check_runs")).await {
+                Ok(runs) => runs,
+                Err(error) if check_gone(&error) => {
+                    if !self.queue.lock().await.active_id(&job.id) {
+                        self.clear_check_creating(&job.id).await?;
+                    }
+                    return Ok(());
+                }
+                Err(error) => return Err(error),
+            };
+            let job_ext = format!("{}:{}", creating.pr, job.id);
+            for run in runs {
+                let matches_app = run["app"]["id"].as_u64() == Some(app.id);
+                let matches_ext = run["external_id"]
+                    .as_str()
+                    .is_some_and(|ext| ext == job_ext || ext == job.id);
+                let incomplete = run["status"].as_str() != Some("completed");
+                if matches_app
+                    && matches_ext
+                    && incomplete
+                    && let Some(run_id) = run["id"].as_u64()
+                {
+                    if self.queue.lock().await.active_id(&job.id) {
+                        return Ok(());
+                    }
+                    let path = format!("/repos/{}/check-runs/{run_id}", creating.repo.full_name);
+                    match self
+                        .api
+                        .request(
+                            reqwest::Method::PATCH,
+                            &path,
+                            &token,
+                            Some(json!({
+                                "status": "completed", "conclusion": "cancelled",
+                                "completed_at": crate::timeutil::now_rfc3339(),
+                                "output": {"title": "Review cancelled", "summary": "server restarted"}
+                            })),
+                        )
+                        .await
+                    {
+                        Ok(_) => {}
+                        Err(error) if check_gone(&error) => {}
+                        Err(error) => return Err(error),
+                    }
+                }
+            }
+            if !self.queue.lock().await.active_id(&job.id) {
+                self.clear_check_creating(&job.id).await?;
+            }
         }
         Ok(())
+    }
+
+    async fn check_installation_inaccessible(&self, repo: &Repo) -> bool {
+        let inventory = self.installations.lock().await;
+        !inventory.install_url.is_empty()
+            && !inventory
+                .installations
+                .iter()
+                .any(|i| i.id == repo.installation && i.allowed && !i.suspended && !i.denied)
     }
 
     async fn clear_check(&self, id: &str, check_id: u64) -> Result<()> {
@@ -851,6 +1124,14 @@ impl Server {
             {
                 check.pending = false;
             }
+            job.check_creating = None;
+        })
+        .await
+    }
+
+    async fn clear_check_creating(&self, id: &str) -> Result<()> {
+        self.patch_job(id, |job| {
+            job.check_creating = None;
         })
         .await
     }
@@ -915,25 +1196,86 @@ impl Server {
         .await
     }
     pub async fn prune_jobs(&self) -> Result<()> {
-        let queue = self.queue.lock().await;
-        let active: BTreeSet<_> = queue
-            .pending
-            .values()
-            .chain(queue.running.values().map(|running| &running.job))
-            .map(|job| job.id.as_str())
-            .collect();
-        let mut dashboard = self.dashboard.lock().await;
-        let mut jobs: Vec<_> = dashboard.jobs.values().cloned().collect();
-        jobs.sort_by(|a, b| b.queued_at.cmp(&a.queued_at).then(b.id.cmp(&a.id)));
-        for summary in jobs.into_iter().skip(500).filter(JobSummary::terminal) {
-            if active.contains(summary.id.as_str())
-                || summary.check.as_ref().is_some_and(|check| check.pending)
-            {
-                continue;
+        let victims: Vec<(String, std::path::PathBuf)> = {
+            let queue = self.queue.lock().await;
+            let active: BTreeSet<_> = queue
+                .pending
+                .values()
+                .chain(queue.running.values().map(|running| &running.job))
+                .map(|job| job.id.clone())
+                .collect();
+            let dashboard = self.dashboard.lock().await;
+            let mut jobs: Vec<_> = dashboard.jobs.values().cloned().collect();
+            jobs.sort_by(|a, b| b.queued_at.cmp(&a.queued_at).then(b.id.cmp(&a.id)));
+            // Keep up to 9 consecutive index failures per repository so backoff
+            // survives pruning (delay reaches its 24 h cap at 9 failures).
+            const INDEX_BACKOFF_PROTECT_LIMIT: usize = 9;
+            let mut backoff_protected = BTreeSet::new();
+            let mut complete_repos = BTreeSet::new();
+            let mut protected_counts = BTreeMap::<String, usize>::new();
+            for job in jobs.iter().filter(|j| j.kind == "index") {
+                if complete_repos.contains(&job.repo) {
+                    continue;
+                }
+                match job.status.as_str() {
+                    "complete" => {
+                        complete_repos.insert(job.repo.clone());
+                    }
+                    "failed" | "partial" => {
+                        let count = protected_counts.entry(job.repo.clone()).or_insert(0);
+                        if *count < INDEX_BACKOFF_PROTECT_LIMIT {
+                            *count += 1;
+                            backoff_protected.insert(job.id.clone());
+                        }
+                    }
+                    _ => {}
+                }
             }
-            let dir = job_dir(&self.settings.data_dir, &summary.id)?;
-            std::fs::remove_dir_all(dir).context("remove old job")?;
-            dashboard.jobs.remove(&summary.id);
+            let mut victims = Vec::new();
+            for summary in jobs.into_iter().skip(500).filter(JobSummary::terminal) {
+                if active.contains(&summary.id)
+                    || backoff_protected.contains(&summary.id)
+                    || summary.check.as_ref().is_some_and(|check| check.pending)
+                    || summary.check_creating.is_some()
+                {
+                    continue;
+                }
+                let dir = job_dir(&self.settings.data_dir, &summary.id)?;
+                victims.push((summary.id, dir));
+            }
+            if !victims.is_empty() {
+                super::api::record_reviewed(&dashboard, &self.settings.data_dir);
+            }
+            victims
+        };
+        if victims.is_empty() {
+            return Ok(());
+        }
+        let (removed, first_error) = tokio::task::spawn_blocking(move || {
+            let mut removed = Vec::with_capacity(victims.len());
+            let mut first_error: Option<anyhow::Error> = None;
+            for (id, dir) in victims {
+                if let Err(error) = std::fs::remove_dir_all(&dir)
+                    && error.kind() != std::io::ErrorKind::NotFound
+                {
+                    if first_error.is_none() {
+                        first_error = Some(anyhow::Error::from(error).context("remove old job"));
+                    }
+                    continue;
+                }
+                removed.push(id);
+            }
+            (removed, first_error)
+        })
+        .await?;
+        if !removed.is_empty() {
+            let mut dashboard = self.dashboard.lock().await;
+            for id in removed {
+                dashboard.jobs.remove(&id);
+            }
+        }
+        if let Some(error) = first_error {
+            return Err(error);
         }
         Ok(())
     }

@@ -1,6 +1,5 @@
 use crate::provider::{ChatMessage, ModelClient, ProviderError, ToolCall, ToolSpec};
 use crate::tools::ToolBox;
-use serde::{Deserialize, Serialize};
 use std::time::Duration;
 use tokio::time::Instant;
 
@@ -32,14 +31,23 @@ impl<T: AgentTools> AgentTools for std::sync::Arc<T> {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum StopReason {
     Terminal,
     ToolBudget,
     TimeBudget,
     NoTerminalCall,
-    ProviderError,
+    /// Carries `ProviderError::public_reason`, never provider text.
+    ProviderError(&'static str),
+}
+
+impl std::fmt::Display for StopReason {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::ProviderError(why) => f.write_str(why),
+            other => write!(f, "{other:?}"),
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -63,20 +71,33 @@ pub struct AgentBudget {
     pub max_seconds: u64,
 }
 
-async fn run_tool_calls(
+/// Run a batch of tool calls concurrently under a shared deadline. Any sibling
+/// that finishes before `limit` keeps its real output; only calls still in
+/// flight when `limit` expires receive a time-budget error.
+async fn run_tool_calls_bounded(
     toolbox: &dyn AgentTools,
     calls: &[ToolCall],
-) -> Vec<(String, String, String)> {
-    futures::future::join_all(calls.iter().map(|c| {
+    limit: Duration,
+) -> (Vec<(String, String, String)>, bool) {
+    let deadline = tokio::time::Instant::now() + limit;
+    let results = futures_util::future::join_all(calls.iter().map(|c| {
         let name = c.name.clone();
         let args = c.arguments.clone();
         let id = c.id.clone();
         async move {
-            let res = toolbox.call(&name, args).await;
-            (id, name, res)
+            match tokio::time::timeout_at(deadline, toolbox.call(&name, args)).await {
+                Ok(res) => ((id, name, res), false),
+                Err(_) => (
+                    (id, name, r#"{"error":"not executed: time budget"}"#.into()),
+                    true,
+                ),
+            }
         }
     }))
-    .await
+    .await;
+    let timed_out = results.iter().any(|(_, t)| *t);
+    let out = results.into_iter().map(|(r, _)| r).collect();
+    (out, timed_out)
 }
 
 /// Try to interpret a bare-text assistant reply as the terminal tool's args.
@@ -121,7 +142,7 @@ pub async fn run_agent(
     run_agent_checked(
         client,
         system,
-        user,
+        &[user],
         toolbox,
         terminal_tool,
         budget,
@@ -160,10 +181,12 @@ pub(crate) const TERMINAL_GRACE: Duration = Duration::from_secs(20);
 /// the model once and it may resubmit; the second submission is final.
 /// Every provider request and tool batch is bounded by the remaining
 /// time budget, so a hung provider or tool cannot outlive the deadline.
+/// Each `user` part is its own message, so runs that start with the same
+/// parts can share a cached prefix.
 pub async fn run_agent_checked(
     client: &dyn ModelClient,
     system: &str,
-    user: &str,
+    user: &[&str],
     toolbox: &dyn AgentTools,
     terminal_tool: &ToolSpec,
     budget: &AgentBudget,
@@ -171,7 +194,8 @@ pub async fn run_agent_checked(
 ) -> Result<AgentRun, ProviderError> {
     let mut specs = toolbox.specs();
     let system = format!("{system}\n\n{}", tool_note(&specs));
-    let mut messages = vec![ChatMessage::system(system), ChatMessage::user(user)];
+    let mut messages = vec![ChatMessage::system(system)];
+    messages.extend(user.iter().map(|part| ChatMessage::user(*part)));
     specs.push(terminal_tool.clone());
     let mut tool_calls = 0u32;
     let mut nudged = false;
@@ -187,6 +211,8 @@ pub async fn run_agent_checked(
         .is_some()
     {
         " Include every finding you already have, and list each changed area you did not finish checking in `not_checked`."
+    } else if terminal_tool.name == "submit_verdict" {
+        " Submit `accepted` or `rejected` only if the code you already read settles it; otherwise submit `uncertain` and name the missing check."
     } else {
         ""
     };
@@ -205,6 +231,7 @@ pub async fn run_agent_checked(
     // may instead receive grace if its notice is sent after the hard deadline.
     let mut soft_timed_out = false;
     let mut hard_notice_grace = false;
+    let mut mixed_edit_retried = false;
     let wrap_up = |name: &str| {
         ChatMessage::user(format!(
             "Budget exhausted; call {name} now with what you have.{unfinished}"
@@ -248,6 +275,7 @@ pub async fn run_agent_checked(
             };
             messages.push(wrap_up(&terminal_tool.name));
         } else if !budget_warned
+            && !budget_notice_sent
             && budget.max_tool_calls >= 10
             && budget.max_tool_calls - tool_calls <= budget.max_tool_calls / 5
         {
@@ -333,7 +361,7 @@ pub async fn run_agent_checked(
                     final_call: None,
                     transcript_len: messages.len(),
                     tool_calls,
-                    stopped: StopReason::ProviderError,
+                    stopped: StopReason::ProviderError(e.public_reason()),
                     repaired,
                 });
             }
@@ -402,6 +430,13 @@ pub async fn run_agent_checked(
                     )));
                     continue;
                 }
+            } else if !nudged && !budget_notice_sent {
+                nudged = true;
+                messages.push(ChatMessage::user(format!(
+                    "Call `{}` to finish.",
+                    terminal_tool.name
+                )));
+                continue;
             }
             if budget_notice_sent {
                 tracing::warn!(
@@ -432,6 +467,49 @@ pub async fn run_agent_checked(
 
         // check terminal first
         if let Some(c) = msg.tool_calls.iter().find(|c| c.name == terminal_tool.name) {
+            let has_mutating_sibling = msg.tool_calls.iter().any(|o| {
+                o.id != c.id
+                    && matches!(
+                        o.name.as_str(),
+                        "replace_in_file" | "write_file" | "create_file" | "delete_file"
+                    )
+            });
+            if has_mutating_sibling {
+                // Allow at most one retry before the wrap-up notice while time
+                // remains, counting it against the tool budget so repeated
+                // edit+submit turns cannot spin until wall-time expiry.
+                if !budget_notice_sent && !mixed_edit_retried && time_left() {
+                    mixed_edit_retried = true;
+                    tool_calls = tool_calls.saturating_add(1);
+                    for other in &msg.tool_calls {
+                        let msg = if other.id == c.id {
+                            r#"{"error":"not executed: do not combine file edits with the terminal submission in one turn; apply edits first and then submit"}"#
+                        } else {
+                            r#"{"error":"not executed: retry this edit in a turn before submitting"}"#
+                        };
+                        messages.push(ChatMessage::tool(
+                            other.id.clone(),
+                            other.name.clone(),
+                            msg.to_string(),
+                        ));
+                    }
+                    continue;
+                }
+                // Fail closed once the retry is spent: the submission may
+                // describe edits that were never executed, so it is not
+                // accepted, and a wrap-up turn would invite the same claim.
+                return Ok(AgentRun {
+                    final_call: None,
+                    transcript_len: messages.len(),
+                    tool_calls,
+                    stopped: if budget_notice_sent {
+                        budget_stop
+                    } else {
+                        StopReason::NoTerminalCall
+                    },
+                    repaired,
+                });
+            }
             let Some(m) = repair_msg(c, repaired) else {
                 return Ok(AgentRun {
                     final_call: Some(c.clone()),
@@ -515,27 +593,7 @@ pub async fn run_agent_checked(
             tool_calls += exec.len() as u32;
             continue;
         }
-        let results = match tokio::time::timeout(tool_limit, run_tool_calls(toolbox, exec)).await {
-            Ok(r) => r,
-            Err(_) => {
-                // past the soft deadline: answer every call so the
-                // transcript stays valid, then use the reserve to submit
-                tracing::warn!("tool batch hit the soft deadline; requesting wrap-up");
-                for c in msg.tool_calls.iter() {
-                    messages.push(ChatMessage::tool(
-                        c.id.clone(),
-                        c.name.clone(),
-                        r#"{"error":"not executed: time budget"}"#.to_string(),
-                    ));
-                }
-                tool_calls += exec.len() as u32;
-                budget_notice_sent = true;
-                budget_stop = StopReason::TimeBudget;
-                soft_timed_out = true;
-                messages.push(wrap_up(&terminal_tool.name));
-                continue;
-            }
-        };
+        let (results, timed_out) = run_tool_calls_bounded(toolbox, exec, tool_limit).await;
         tool_calls += exec.len() as u32;
         for (id, name, res) in results {
             messages.push(ChatMessage::tool(id, name, res));
@@ -546,6 +604,13 @@ pub async fn run_agent_checked(
                 c.name.clone(),
                 r#"{"error":"not executed: budget"}"#.to_string(),
             ));
+        }
+        if timed_out {
+            tracing::warn!("tool batch hit the soft deadline; requesting wrap-up");
+            budget_notice_sent = true;
+            budget_stop = StopReason::TimeBudget;
+            soft_timed_out = true;
+            messages.push(wrap_up(&terminal_tool.name));
         }
     }
 }

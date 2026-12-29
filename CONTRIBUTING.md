@@ -2,14 +2,15 @@
 
 ## Build and test
 
-Rust toolchain per `rust-toolchain.toml`. Everything below runs offline.
+Use stable Rust and build the embedded dashboard first. Integration tests use local mock endpoints and run the Vera binary named by `REVERA_TEST_VERA` (absolute path) or found on `PATH`. If neither is available, they skip the real CLI.
 
 ```sh
+(cd web && npm ci && npm run check && npm run build)
 cargo fmt --check && cargo clippy --all-targets -- -D warnings
-cargo test
+cargo test --locked               # finds Vera on PATH unless REVERA_TEST_VERA is set
 scripts/test-install-revera.sh && scripts/test-install-vera.sh && scripts/test-action-outcome.sh
 scripts/test-verify-release-report.sh  # release-verify report checks (mock GitHub)
-scripts/check-versions.sh          # Cargo.toml and action.yml agree
+scripts/check-versions.sh          # Cargo.toml, action.yml, and Vera pins agree
 scripts/check-docs-hygiene.sh      # tracked text has no routing intermediary names
 eval/test-run-all.sh               # eval runner plan (no API calls)
 eval/test-frozen.sh                # frozen-candidate harness with scripted validators
@@ -27,7 +28,7 @@ cargo +1.89 check --all-targets --locked   # rust-version in Cargo.toml
 
 Live checks, run when the relevant endpoint and key are available:
 
-- `REVERA_EMBEDDING_BASE_URL=… REVERA_EMBEDDING_API_KEY=… VERA_HOME=$HOME/.vera-revera fixtures/run-fixture.sh`
+- `REVERA_EMBEDDING_BASE_URL=… REVERA_EMBEDDING_API_KEY=… REVERA_VERA_HOME=$HOME/.vera-revera fixtures/run-fixture.sh`
   — scripted models against a real Vera index (break → fix → clean →
   delegated → panel).
 - `REVERA_MODEL_BASE_URL=… REVERA_MODEL_API_KEY=… revera review --repo <path> --base <rev> --config <cfg>`
@@ -60,12 +61,12 @@ otherwise).
 
 ## Releasing
 
-1. Bump `version` in `Cargo.toml` (and `Cargo.lock`) and the
-   `revera-version` default in `action.yml`; `scripts/check-versions.sh`
-   must pass.
+1. Bump `version` in `Cargo.toml` (and `Cargo.lock`), the `revera-version`
+   default in `action.yml` (plus all Vera pins when bumping Vera), and add a
+   `## vX.Y.Z` section to `CHANGELOG.md`; `scripts/check-versions.sh` must pass.
 2. Merge to `main`, then tag the merge commit `vX.Y.Z` and push the tag.
 3. `release.yml` builds static `x86_64` and `aarch64` musl binaries and
-   publishes them with SHA-256 checksums and generated notes. It also pushes
+   publishes them with SHA-256 checksums and notes from `CHANGELOG.md`. It also pushes
    the `ghcr.io/veratools/revera:X.Y.Z` image (amd64 and arm64). It does not
    mark the release Latest, move the `vX` major tag or move the `:0` image.
 4. Prove the published binary on a fixture PR with a known defect:
@@ -80,8 +81,10 @@ otherwise).
    `vera search --rerank-status` probe the workflow runs after the review.
    The proof's "Binary SHA-256" is the extracted `revera` binary; the
    release's `.sha256` file is the tarball's checksum. If a run fails because
-   a model call errored rather than because the defect was missed, amend the
-   fixture commit (keeping `[skip ci]`), force-push and dispatch again.
+   a model call errored or the rerank probe timed out, rather than because
+   the defect was missed, close the fixture PR and open a new one from a new
+   branch. Revera reuses a review of identical content and then builds no
+   index, so the probe would have nothing to search.
 5. For releases that change the App server, run the
    [App server smoke test](#app-server-smoke-test) on the `X.Y.Z` image.
 6. Dispatch `release-promote.yml` with the tag. It moves `vX`, marks the
@@ -121,6 +124,9 @@ Record each step as passed, failed or skipped.
    and include the **Fix with your coding agent** instructions and the
    **Fix with Revera** offer. A small, exact remedy should appear as a GitHub
    suggested change.
+   If the server has model presets, also comment `@<app-slug> <preset>` with one that is not
+   the default: the footer must name that preset's review models. Then use **Re-run** on the Revera check on GitHub; the new
+   review must keep the preset.
 5. **Copy the agent prompt.** Open the review from the summary link and use
    **Copy fix instructions** or **Download .md**. They name the reviewed base and head SHAs and the
    finding.

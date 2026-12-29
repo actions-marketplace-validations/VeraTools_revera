@@ -7,48 +7,49 @@ review:
   max_diff_bytes: 400000
 models:
   investigator:
-    protocol: openai-chat
-    base_url: ${REVERA_MODEL_BASE_URL}
-    api_key_env: REVERA_MODEL_API_KEY
-    model: glm-5.3
-    max_output_tokens: 16000
-    temperature: 0.2
+    protocol: openai-responses
+    base_url: ${REVERA_FALLBACK_BASE_URL}
+    api_key_env: REVERA_FALLBACK_API_KEY
+    model: gpt-6.2-sol
+    max_output_tokens: 32000
     reasoning: high
     fallback:
-      - protocol: openai-chat
+      - protocol: anthropic
         base_url: ${REVERA_FALLBACK_BASE_URL}
         api_key_env: REVERA_FALLBACK_API_KEY
-        model: factory/glm-5.3
-        max_output_tokens: 16000
-        temperature: 0.2
-        reasoning: high
+        model: factory/claude-opus-5-6
+        max_output_tokens: 32000
+        reasoning: low
   validator:
-    protocol: openai-chat
-    base_url: ${REVERA_MODEL_BASE_URL}
-    api_key_env: REVERA_MODEL_API_KEY
-    model: glm-5.3-flash
-    max_output_tokens: 4000
-    temperature: 0.2
-    reasoning: high
+    protocol: anthropic
+    base_url: ${REVERA_FALLBACK_BASE_URL}
+    api_key_env: REVERA_FALLBACK_API_KEY
+    model: factory/claude-haiku-5-5
+    max_output_tokens: 32000
+    reasoning: xhigh
     fallback:
-      - protocol: openai-chat
+      - protocol: openai-responses
         base_url: ${REVERA_FALLBACK_BASE_URL}
         api_key_env: REVERA_FALLBACK_API_KEY
-        model: factory/glm-5.3-flash
-        max_output_tokens: 4000
-        temperature: 0.2
-        reasoning: high
+        model: gpt-6.3-astra
+        max_output_tokens: 32000
+        reasoning: medium
 vera:
-  version: "2.4.1"
+  version: "3.1.0"
   backend: api
   embedding:
     base_url: ${REVERA_EMBEDDING_BASE_URL}
     model: qwen/qwen3-embedding-8b
+    # Concurrent self-review jobs share an endpoint that returned HTTP 429
+    # during cold builds at Vera's default of eight requests per job.
+    max_concurrent_requests: 2
     api_key_env: REVERA_EMBEDDING_API_KEY
   reranker:
     base_url: ${REVERA_RERANKER_BASE_URL}
-    model: Qwen/Qwen3-Reranker-8B
+    model: cohere/rerank-5-pro
     api_key_env: REVERA_RERANKER_API_KEY
+    protocol: generic
+    candidates: 50
 budget:
   agent_max_tool_calls: 80
   agent_max_seconds: 900

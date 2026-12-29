@@ -2,6 +2,8 @@
 //! Skipped (with a note) when no `vera` executable is available; set
 //! `REVERA_TEST_VERA` to an executable path to force a specific binary.
 
+#[path = "integration/common.rs"]
+mod common;
 use revera::config::{Config, VeraBackend};
 use revera::vera::{RerankSettings, RerankState, VeraClient};
 use serde_json::{Value, json};
@@ -52,12 +54,7 @@ impl Respond for Rerank {
 }
 
 fn git(dir: &Path, args: &[&str]) {
-    let s = std::process::Command::new("git")
-        .current_dir(dir)
-        .args(args)
-        .output()
-        .unwrap();
-    assert!(s.status.success(), "{}", String::from_utf8_lossy(&s.stderr));
+    crate::common::git(dir, args);
 }
 
 fn fixture_repo() -> tempfile::TempDir {
@@ -146,7 +143,7 @@ fn reranker_config_pairs_include_effective_budgets_only_when_configured() {
             ("retrieval.reranker_return_documents", "false".into()),
         ]
     );
-    for backend in [VeraBackend::Api, VeraBackend::Local] {
+    for backend in [VeraBackend::Api, VeraBackend::Local, VeraBackend::BlinkCode] {
         for (extra, candidates, max_doc_chars) in [
             ("protocol: generic", "20", "2000"),
             (
@@ -534,17 +531,14 @@ async fn legacy_cache_without_identity_is_rebuilt() {
 #[cfg(unix)]
 #[tokio::test]
 async fn failed_reranker_shutdown_is_a_configuration_error() {
-    use std::os::unix::fs::PermissionsExt;
     let dir = tempfile::tempdir().unwrap();
     // a vera whose `config set retrieval.*` always fails (embedding
     // settings apply, so the reranker path is what fails)
     let exe = dir.path().join("vera");
-    std::fs::write(
+    write_script(
         &exe,
         "#!/bin/sh\ncase \"$3\" in retrieval.*) echo 'config locked' >&2; exit 1;; esac\nexit 0\n",
-    )
-    .unwrap();
-    std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(0o755)).unwrap();
+    );
     let repo = fixture_repo();
     let home = tempfile::tempdir().unwrap();
     for rr in [None, Some("protocol: generic")] {
@@ -560,23 +554,77 @@ async fn failed_reranker_shutdown_is_a_configuration_error() {
     }
 }
 
+#[cfg(unix)]
+/// Writes an executable test script from a child process. If the test process wrote
+/// it, a process started by another test at that moment could inherit the open file,
+/// and running the script would then fail with "Text file busy".
+fn write_script(path: &Path, body: impl AsRef<[u8]>) {
+    use std::io::Write;
+    let mut child = std::process::Command::new("sh")
+        .args(["-c", r#"cat > "$1" && chmod 755 "$1""#, "sh"])
+        .arg(path)
+        .stdin(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(body.as_ref())
+        .unwrap();
+    assert!(child.wait().unwrap().success());
+}
+
 /// A fake `vera` that logs each invocation and fails `config set` for keys
 /// matching the shell pattern `fail`.
 #[cfg(unix)]
 fn logging_vera(dir: &Path, fail: &str) -> (PathBuf, PathBuf) {
-    use std::os::unix::fs::PermissionsExt;
     let exe = dir.join("vera");
     let log = dir.join("calls.log");
-    std::fs::write(
+    write_script(
         &exe,
         format!(
             "#!/bin/sh\necho \"$*\" >> '{}'\ncase \"$3\" in {fail}) echo 'refused' >&2; exit 1;; esac\nexit 0\n",
             log.display()
         ),
-    )
-    .unwrap();
-    std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(0o755)).unwrap();
+    );
     (exe, log)
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn blink_is_distinct_from_local_and_requires_cli_support() {
+    let dir = tempfile::tempdir().unwrap();
+    let (exe, log) = logging_vera(dir.path(), "__none__");
+    let repo = fixture_repo();
+    let yaml = format!(
+        "models:\n  investigator: {{protocol: scripted, script: /dev/null, model: m}}\nvera:\n  executable: '{}'\n  backend: blink-code\n",
+        exe.display()
+    );
+    let mut cfg = Config::parse(&yaml, "t").unwrap();
+    let blink = VeraClient::from_config(&cfg.vera, repo.path()).unwrap();
+    cfg.vera.backend = VeraBackend::Local;
+    assert_ne!(blink.index_key, cfg.vera.index_key());
+    assert!(
+        blink
+            .env
+            .contains(&("VERA_BACKEND".into(), "blink-code".into()))
+    );
+    // The fake executable returns no JSON. Only inspect what was requested.
+    assert!(blink.ensure_index().await.is_err());
+    let index = repo.path().join(".vera");
+    std::fs::create_dir_all(&index).unwrap();
+    std::fs::write(index.join("existing"), b"usable").unwrap();
+    let err = blink.ensure_index().await.unwrap_err();
+    assert!(err.to_string().contains("existing index preserved"));
+    assert!(index.join("existing").is_file());
+    assert!(blink.search("--api", None, None, None, 3).await.is_err());
+    let calls = std::fs::read_to_string(log).unwrap();
+    assert!(calls.contains("index --blink-code . --json"), "{calls}");
+    assert!(
+        calls.contains("search --blink-code -n 3 --json -- --api"),
+        "{calls}"
+    );
 }
 
 #[cfg(unix)]

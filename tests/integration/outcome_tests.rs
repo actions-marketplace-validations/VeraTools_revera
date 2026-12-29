@@ -245,7 +245,7 @@ async fn malformed_terminal_gets_exactly_one_repair() {
     let r = run_agent_checked(
         &stub,
         "s",
-        "u",
+        &["u"],
         &tb,
         &terminal_submit_findings_spec(),
         &budget(),
@@ -278,7 +278,7 @@ async fn second_malformed_submission_is_final() {
     let r = run_agent_checked(
         &stub,
         "s",
-        "u",
+        &["u"],
         &tb,
         &terminal_submit_findings_spec(),
         &budget(),
@@ -319,7 +319,7 @@ async fn stalled_provider_is_cut_at_the_time_budget() {
     let r = run_agent_checked(
         &Hang,
         "s",
-        "u",
+        &["u"],
         &tb,
         &terminal_submit_findings_spec(),
         &AgentBudget {
@@ -354,7 +354,7 @@ async fn bare_text_unrelated_json_is_not_a_submission() {
     let r = run_agent_checked(
         &stub,
         "s",
-        "u",
+        &["u"],
         &tb,
         &terminal_submit_findings_spec(),
         &budget(),
@@ -545,6 +545,8 @@ fn comment(id: u64, body: &str, author: Option<&str>, bot: bool) -> GhComment {
         body: body.into(),
         author: author.map(Into::into),
         author_is_bot: bot,
+        commit_id: None,
+        original_commit_id: None,
     }
 }
 
@@ -815,6 +817,30 @@ fn summary_presentation_retrieval_unavailable_and_provider_timeout() {
     assert!(s.contains("provider request timed out"));
     assert!(s.contains("Semantic retrieval unavailable (vera update timed out after 120s)"));
     assert!(s.contains("lexical search only"));
+}
+
+#[test]
+fn summary_presentation_sanitizes_retrieval_unavailable() {
+    use revera::report::Summary;
+    let s = render(&Summary {
+        coverage: "x",
+        status: Some(RunStatus::Partial),
+        strategy: "baseline",
+        retrieval_unavailable: Some(
+            "vera update failed: @someone see https://docs.example.test\n<tag>detail</tag> [x]",
+        ),
+        ..Default::default()
+    });
+    let line = s
+        .lines()
+        .find(|l| l.starts_with("> Semantic retrieval unavailable ("))
+        .expect("retrieval blockquote present");
+    assert!(!line.contains("@someone"), "{line}");
+    assert!(!line.contains("https://docs.example.test"), "{line}");
+    assert!(!line.contains("<tag>"), "{line}");
+    assert!(line.contains("&lt;tag>"), "{line}");
+    assert!(line.contains(r"\[x\]"), "{line}");
+    assert!(line.ends_with("; repository-wide lookups used lexical search only."));
 }
 
 #[test]

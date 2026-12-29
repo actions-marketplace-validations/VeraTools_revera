@@ -12,45 +12,54 @@ fn comment(body: &str) -> Value {
 #[test]
 fn mention_commands_require_boundaries_and_ignore_markdown_code_and_quotes() {
     for (body, expected) in [
-        ("@revera-test review", Command::Review(None)),
+        ("@revera-test review", Command::Review(None, None)),
         (
             "Please @REVERA-TEST quick",
-            Command::Review(Some(Mode::Quick)),
+            Command::Review(Some(Mode::Quick), None),
         ),
-        ("(@Revera-Test deep", Command::Review(Some(Mode::Deep))),
+        (
+            "(@Revera-Test deep",
+            Command::Review(Some(Mode::Deep), None),
+        ),
         (
             "@revera-test review standard",
-            Command::Review(Some(Mode::Standard)),
+            Command::Review(Some(Mode::Standard), None),
         ),
         (
             "@revera-test review quick",
-            Command::Review(Some(Mode::Quick)),
+            Command::Review(Some(Mode::Quick), None),
         ),
         (
             "@revera-test review deep",
-            Command::Review(Some(Mode::Deep)),
+            Command::Review(Some(Mode::Deep), None),
         ),
-        ("@revera-test review this, please.", Command::Review(None)),
-        ("@revera-test review.", Command::Review(None)),
-        ("@revera-test deep!", Command::Review(Some(Mode::Deep))),
+        (
+            "@revera-test review this, please.",
+            Command::Review(None, None),
+        ),
+        ("@revera-test review.", Command::Review(None, None)),
+        (
+            "@revera-test deep!",
+            Command::Review(Some(Mode::Deep), None),
+        ),
         (
             "@revera-test review deep, thanks",
-            Command::Review(Some(Mode::Deep)),
+            Command::Review(Some(Mode::Deep), None),
         ),
         ("@revera-test help", Command::Help),
         ("@revera-test nonsense", Command::Help),
         ("@revera-test", Command::Help),
         (
             "> @revera-test deep\n@revera-test quick",
-            Command::Review(Some(Mode::Quick)),
+            Command::Review(Some(Mode::Quick), None),
         ),
         (
             "`@revera-test deep` @revera-test review",
-            Command::Review(None),
+            Command::Review(None, None),
         ),
     ] {
         assert_eq!(
-            mentions::command(body, "revera-test"),
+            mentions::command(body, "revera-test", &[]),
             Some(expected),
             "{body}"
         );
@@ -71,7 +80,7 @@ fn mention_commands_require_boundaries_and_ignore_markdown_code_and_quotes() {
         "``@revera-test deep``",
         "```\n@revera-test deep",
     ] {
-        assert_eq!(mentions::command(body, "revera-test"), None, "{body}");
+        assert_eq!(mentions::command(body, "revera-test", &[]), None, "{body}");
     }
 }
 
@@ -82,7 +91,7 @@ fn mention_events_gate_associations_bots_edits_and_non_pr_comments() {
         let mut value = comment("@revera-test review");
         value["comment"]["author_association"] = json!(association);
         assert!(
-            mentions::event(&value, "revera-test", &preferences)
+            mentions::event(&value, "revera-test", &preferences, &[])
                 .unwrap()
                 .is_some()
         );
@@ -97,7 +106,7 @@ fn mention_events_gate_associations_bots_edits_and_non_pr_comments() {
         let mut value = comment("@revera-test review");
         value["comment"]["author_association"] = json!(association);
         assert!(
-            mentions::event(&value, "revera-test", &preferences)
+            mentions::event(&value, "revera-test", &preferences, &[])
                 .unwrap()
                 .is_none()
         );
@@ -125,7 +134,7 @@ fn mention_events_gate_associations_bots_edits_and_non_pr_comments() {
         let mut payload = comment("@revera-test review");
         payload[field] = value;
         assert!(
-            mentions::event(&payload, "revera-test", &preferences)
+            mentions::event(&payload, "revera-test", &preferences, &[])
                 .unwrap()
                 .is_none()
         );
@@ -135,7 +144,7 @@ fn mention_events_gate_associations_bots_edits_and_non_pr_comments() {
         ..Default::default()
     };
     assert!(
-        mentions::event(&comment("@revera-test help"), "revera-test", &off)
+        mentions::event(&comment("@revera-test help"), "revera-test", &off, &[])
             .unwrap()
             .is_none()
     );
@@ -158,6 +167,7 @@ async fn invoke(server: &Server, payload: Value) {
         &payload,
         &test_app().slug,
         &server.dashboard.lock().await.preferences,
+        &[],
     )
     .unwrap()
     .unwrap();
@@ -253,7 +263,7 @@ async fn concurrent_duplicate_mentions_admit_one_review_or_help_reply() {
                 .await;
         }
         let payload = comment(&format!("@revera-test {command}"));
-        futures::future::join_all((0..8).map(|_| invoke(&server, payload.clone()))).await;
+        futures_util::future::join_all((0..8).map(|_| invoke(&server, payload.clone()))).await;
         assert_eq!(
             mock.received_requests().await.unwrap().len(),
             if command == "review" { 3 } else { 2 }
@@ -410,9 +420,14 @@ async fn mentions_acknowledge_then_force_current_head_and_ignore_auto_filters() 
         ("deep", Mode::Deep),
         ("review standard", Mode::Standard),
         ("review quick", Mode::Quick),
+        ("strong", Mode::Deep),
+        ("review quick strong", Mode::Quick),
     ] {
         let mock = MockServer::start().await;
         let (data, server) = server(&mock, runner::Runner::current().unwrap(), true).await;
+        let models = CONFIG.trim_start_matches("models:").replace('\n', "\n  ");
+        let presets = format!("{CONFIG}model_presets:\n  strong:{}\n", models.trim_end());
+        std::fs::write(&server.config, presets).unwrap();
         {
             let mut dashboard = server.dashboard.lock().await;
             dashboard.preferences.default_trigger = Trigger::Mention;
@@ -459,6 +474,10 @@ async fn mentions_acknowledge_then_force_current_head_and_ignore_auto_filters() 
         let review = &queue.pending[&(1, 7, Installed)];
         assert_eq!(review.head(), "current-head-not-webhook-head");
         assert_eq!(review.mode, expected);
+        assert_eq!(
+            review.preset.as_deref(),
+            text.contains("strong").then_some("strong")
+        );
         assert_eq!(review.trigger, "mention");
         assert_eq!(review.comment, Some(33));
         assert!(matches!(
@@ -468,10 +487,56 @@ async fn mentions_acknowledge_then_force_current_head_and_ignore_auto_filters() 
         let meta = job_metadata(data.path(), review);
         assert_eq!(meta["mode"], json!(expected));
         assert_eq!(meta["trigger"], "mention");
-        let requests = mock.received_requests().await.unwrap();
-        assert!(requests[1].url.path().ends_with("/reactions"));
-        assert_eq!(requests[2].url.path(), "/repos/owner/repo/pulls/7");
+        drop(queue);
+        let requests = tokio::time::timeout(std::time::Duration::from_secs(3), async {
+            loop {
+                let requests = mock.received_requests().await.unwrap();
+                if requests.len() >= 3 {
+                    return requests;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(requests[1].url.path(), "/repos/owner/repo/pulls/7");
+        assert!(requests[2].url.path().ends_with("/reactions"));
         task.abort();
+    }
+}
+
+#[test]
+fn mention_commands_accept_known_model_presets_with_or_without_a_mode() {
+    let presets = ["strong".to_string(), "primary".to_string()];
+    let strong = || Some("strong".to_string());
+    for (body, expected) in [
+        ("@app strong", Command::Review(None, strong())),
+        ("@app review strong", Command::Review(None, strong())),
+        (
+            "@app review deep strong, please",
+            Command::Review(Some(Mode::Deep), strong()),
+        ),
+        (
+            "@app Strong quick",
+            Command::Review(Some(Mode::Quick), strong()),
+        ),
+        (
+            "@app review primary",
+            Command::Review(None, Some("primary".into())),
+        ),
+        // Prose after the command is not searched for a preset.
+        (
+            "@app review this strong change",
+            Command::Review(None, None),
+        ),
+        ("@app review weak", Command::Review(None, None)),
+        ("@app weak", Command::Help),
+    ] {
+        assert_eq!(
+            mentions::command(body, "app", &presets),
+            Some(expected),
+            "{body}"
+        );
     }
 }
 
@@ -524,8 +589,8 @@ async fn closed_pr_mentions_reply_instead_of_reviewing() {
     mention_token(&mock).await;
     Mock::given(method("POST"))
         .and(path("/repos/owner/repo/issues/comments/33/reactions"))
-        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"id": 44})))
-        .expect(1)
+        .respond_with(ResponseTemplate::new(201).set_body_json(json!({"id": 44})))
+        .expect(0)
         .mount(&mock)
         .await;
     Mock::given(method("GET"))
@@ -1042,19 +1107,24 @@ fn builtin_profiles_use_deep_panel_and_preserve_validation_and_index_identity() 
 }
 
 #[tokio::test]
-async fn failed_pr_lookup_after_acknowledgement_adds_confused_reaction() {
+async fn failed_pr_lookup_adds_confused_without_eyes_reaction() {
     let mock = MockServer::start().await;
     let (_data, server) = server(&mock, runner::Runner::current().unwrap(), true).await;
     mention_token(&mock).await;
-    for content in ["eyes", "confused"] {
-        Mock::given(method("POST"))
-            .and(path("/repos/owner/repo/issues/comments/33/reactions"))
-            .and(body_json(json!({"content": content})))
-            .respond_with(ResponseTemplate::new(201).set_body_json(json!({"id": 44})))
-            .expect(1)
-            .mount(&mock)
-            .await;
-    }
+    Mock::given(method("POST"))
+        .and(path("/repos/owner/repo/issues/comments/33/reactions"))
+        .and(body_json(json!({"content": "eyes"})))
+        .respond_with(ResponseTemplate::new(201).set_body_json(json!({"id": 44})))
+        .expect(0)
+        .mount(&mock)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/repos/owner/repo/issues/comments/33/reactions"))
+        .and(body_json(json!({"content": "confused"})))
+        .respond_with(ResponseTemplate::new(201).set_body_json(json!({"id": 44})))
+        .expect(1)
+        .mount(&mock)
+        .await;
     Mock::given(method("GET"))
         .and(path("/repos/owner/repo/pulls/7"))
         .respond_with(ResponseTemplate::new(404))
@@ -1065,6 +1135,7 @@ async fn failed_pr_lookup_after_acknowledgement_adds_confused_reaction() {
         &comment("@revera-test review"),
         "revera-test",
         &Preferences::default(),
+        &[],
     )
     .unwrap()
     .unwrap();
@@ -1188,7 +1259,7 @@ async fn transient_git_fetch_is_retried_and_review_proceeds() {
         std::fs::read_to_string(data.path().join("attempts"))
             .unwrap()
             .trim(),
-        "3"
+        "2"
     );
     let log = std::fs::read_to_string(data.path().join("jobs").join(&current.id).join("log.txt"))
         .unwrap();

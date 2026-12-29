@@ -6,11 +6,12 @@
   "imports": {
     "#lib/api": "./src/lib/api.ts",
     "#lib/config.svelte": "./src/lib/config.svelte.ts",
-    "#lib/events": "./src/lib/events.ts",
+    "#lib/events": "./src/lib/events.svelte.ts",
     "#lib/job-labels": "./src/lib/job-labels.ts",
     "#lib/mock": "./src/lib/mock.ts",
     "#lib/markdown": "./src/lib/markdown.ts",
     "#lib/notices.svelte": "./src/lib/notices.svelte.ts",
+    "#lib/presets.svelte": "./src/lib/presets.svelte.ts",
     "#lib/profiles": "./src/lib/profiles.ts",
     "#lib/theme.svelte": "./src/lib/theme.svelte.ts",
     "#lib/time": "./src/lib/time.ts",
@@ -29,22 +30,20 @@
     "check:browser": "node scripts/browser-check.mjs"
   },
   "dependencies": {
-    "@lucide/svelte": "1.57.0",
-    "bits-ui": "2.19.5",
+    "@lucide/svelte": "1.94.0",
+    "bits-ui": "2.24.3",
     "yaml": "2.9.1"
   },
   "devDependencies": {
-    "@sveltejs/adapter-static": "4.0.0",
-    "@sveltejs/kit": "3.0.1",
-    "@sveltejs/vite-plugin-svelte": "7.3.1",
-    "@tailwindcss/vite": "4.3.3",
-    "playwright": "1.64.1",
-    "prettier": "3.9.10",
-    "prettier-plugin-svelte": "4.1.1",
-    "svelte": "5.57.2",
-    "svelte-check": "4.7.6",
-    "tailwindcss": "4.3.3",
+    "@sveltejs/adapter-static": "4.0.1",
+    "@sveltejs/kit": "3.6.0",
+    "@sveltejs/vite-plugin-svelte": "7.4.0",
+    "playwright": "1.66.1",
+    "prettier": "3.10.3",
+    "prettier-plugin-svelte": "4.2.0",
+    "svelte": "5.63.0",
+    "svelte-check": "4.8.1",
     "typescript": "6.0.3",
-    "vite": "8.3.4"
+    "vite": "8.4.5"
   }
 }

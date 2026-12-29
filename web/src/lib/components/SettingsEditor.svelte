@@ -2,7 +2,7 @@
   import { Tabs } from 'bits-ui';
   import { onMount } from 'svelte';
   import { page } from '$app/state';
-  import { beforeNavigate } from '$app/navigation';
+  import { afterNavigate, beforeNavigate, goto } from '$app/navigation';
   import { Save, Check } from '@lucide/svelte';
   import { api, errorMessage } from '#lib/api';
   import { ConfigDocument, backends, triggers, modes } from '#lib/config.svelte';
@@ -10,7 +10,7 @@
   import type {
     Settings,
     Secret,
-    ServerSettings,
+    ServerSettingsUpdate,
     Role,
     TestResult,
     Trigger,
@@ -27,6 +27,8 @@
   import FallbackModels from './FallbackModels.svelte';
   import WebSearchFields from './WebSearchFields.svelte';
   import MentionCommands from './MentionCommands.svelte';
+  import ModelPresets from './ModelPresets.svelte';
+  import { loadModelPresets, presetLabel, primary } from '#lib/presets.svelte';
   import FixSettings from './FixSettings.svelte';
   import ExternalSettings from './ExternalSettings.svelte';
   import { validFixLimits } from '../fix-policy';
@@ -62,7 +64,8 @@
   ] as const;
   let tab = $state('models');
   let config = $state<ConfigDocument>();
-  let server = $state<ServerSettings>();
+  let server = $state<ServerSettingsUpdate>();
+  let envAllowedOwners = $state<string[]>([]);
   let fixSettings = $state<FixSettingsData>();
   let savedFixes = $state('');
   let fixFormValid = $state(true);
@@ -95,13 +98,42 @@
   );
   const reviewNotesTooLong = $derived(reviewNotesCount > maxNotesCharacters);
   const reviewGuidance = $derived(config?.get(['review', 'guidance'], 'off'));
+  function pickServerUpdate(data: Settings['server']): ServerSettingsUpdate {
+    return {
+      admins: [...data.admins],
+      allowed_owners: [...data.allowed_owners],
+      default_trigger: data.default_trigger,
+      default_mode: data.default_mode,
+      default_preset: data.default_preset ?? null,
+      review_drafts: data.review_drafts,
+      index_on_push: data.index_on_push,
+      skip_authors: [...data.skip_authors],
+    };
+  }
   function hydrate(data: Settings) {
     config = new ConfigDocument(data.yaml);
     separateValidator = config.has(['models', 'validator']);
-    server = data.server;
+    const editable = pickServerUpdate(data.server);
+    server = editable;
+    envAllowedOwners = data.env_allowed_owners ?? [];
     secrets = data.secrets;
     savedYaml = data.yaml;
-    savedServer = JSON.stringify(data.server);
+    savedServer = JSON.stringify(editable);
+  }
+  function readTab() {
+    const url = typeof window !== 'undefined' ? new URL(window.location.href) : page.url;
+    const requested = url.searchParams.get('tab');
+    tab = requested && tabs.some((item) => item.toLowerCase() === requested) ? requested : 'models';
+  }
+  function selectTab(value: string) {
+    tab = value;
+    if (value === 'models') separateValidator = !validatorInherits;
+    const url = new URL(window.location.href);
+    if (value === 'models') url.searchParams.delete('tab');
+    else url.searchParams.set('tab', value);
+    if (url.href !== window.location.href) {
+      void goto(url, { state: {}, shallow: true, replace: true });
+    }
   }
   async function load() {
     try {
@@ -117,16 +149,21 @@
     }
   }
   onMount(() => {
-    const requested = page.url.searchParams.get('tab');
-    if (requested && tabs.some((item) => item.toLowerCase() === requested)) tab = requested;
+    readTab();
     void load();
     void api
-      .overview()
-      .then((data) => (appSlug = data.app.slug))
+      .session()
+      .then((data) => {
+        if (data.app_slug) appSlug = data.app_slug;
+      })
       .catch(() => {});
   });
-  beforeNavigate(({ cancel }) => {
-    if (dirty && !window.confirm('Discard your unsaved settings?')) cancel();
+  afterNavigate(({ type, shallow }) => {
+    if (type !== 'goto' || !shallow) readTab();
+  });
+  beforeNavigate(({ cancel, willUnload, shallow }) => {
+    if (!willUnload && !shallow && dirty && !window.confirm('Discard your unsaved settings?'))
+      cancel();
   });
   function beforeUnload(event: BeforeUnloadEvent) {
     if (dirty) {
@@ -140,23 +177,40 @@
     error = '';
     message = '';
     let configSaved = false;
+    // Snapshot values before dispatch so any edits typed during save stay dirty.
+    const pendingYaml = config.yaml;
+    const pendingServer = JSON.parse(JSON.stringify(server)) as ServerSettingsUpdate;
+    const pendingServerJson = JSON.stringify(pendingServer);
+    const pendingFixes = fixSettings
+      ? (JSON.parse(JSON.stringify(fixSettings.fixes)) as FixSettingsData['fixes'])
+      : undefined;
+    const pendingFixesJson = pendingFixes ? JSON.stringify(pendingFixes) : '';
+    const saveYaml = pendingYaml !== savedYaml;
+    const saveServer = pendingServerJson !== savedServer;
+    const saveFixes = !!pendingFixes && pendingFixesJson !== savedFixes;
     try {
-      if (yamlDirty) {
-        await api.saveConfig(config.yaml);
-        savedYaml = config.yaml;
+      if (saveYaml) {
+        await api.saveConfig(pendingYaml);
+        savedYaml = pendingYaml;
         tests = {};
         configSaved = true;
       }
-      if (serverDirty) {
-        await api.saveServer(server);
-        savedServer = JSON.stringify(server);
+      if (saveServer) {
+        // Another tab may have changed the default since this one loaded.
+        const { default_preset, ...others } = pendingServer;
+        const changed = default_preset !== JSON.parse(savedServer).default_preset;
+        await api.saveServer(changed ? pendingServer : others);
+        savedServer = pendingServerJson;
       }
-      if (fixesDirty && fixSettings) {
-        await api.saveFixSettings(fixSettings.fixes);
-        savedFixes = JSON.stringify(fixSettings.fixes);
+      if (saveFixes && pendingFixes) {
+        await api.saveFixSettings(pendingFixes);
+        savedFixes = pendingFixesJson;
       }
       if (fixSettings) fixSettings.models = (await api.fixSettings()).models;
-      secrets = (await api.settings()).secrets;
+      const latest = await api.settings();
+      secrets = latest.secrets;
+      envAllowedOwners = latest.env_allowed_owners ?? envAllowedOwners;
+      void loadModelPresets();
       message = 'Settings saved.';
     } catch (cause) {
       const partialSave =
@@ -170,8 +224,9 @@
   }
   function discard() {
     config?.replace(savedYaml);
+    tests = {};
     separateValidator = config?.has(['models', 'validator']) || false;
-    server = JSON.parse(savedServer) as ServerSettings;
+    server = JSON.parse(savedServer) as ServerSettingsUpdate;
     if (fixSettings) fixSettings.fixes = JSON.parse(savedFixes);
     fixFormValid = true;
     error = '';
@@ -212,7 +267,7 @@
     busy = role;
     error = '';
     try {
-      tests[role] = await api.test(role);
+      tests[role] = await api.test(role, undefined, presetName());
     } catch (cause) {
       error = errorMessage(cause);
     } finally {
@@ -223,8 +278,10 @@
     busy = role;
     error = '';
     try {
-      modelLists[role] = (await api.models(role)).models;
-      if (!modelLists[role]?.length)
+      const lists = modelLists;
+      const found = (await api.models(role, presetName())).models;
+      lists[role] = found;
+      if (!found.length)
         message = 'This endpoint did not return a model list. Enter the model name manually.';
     } catch (cause) {
       error = errorMessage(cause);
@@ -242,9 +299,17 @@
   function keySource(name: string) {
     return secrets.find((secret) => secret.name === name)?.source || 'missing';
   }
+  // Presets only need naming in requests once there is more than one choice.
+  const presetName = () => (config?.presets().length ? config.preset || primary : undefined);
+  function editPreset(name: string) {
+    config!.selectPreset(name);
+    separateValidator = config!.has(['models', 'validator']);
+    tests = {};
+    modelLists = {};
+  }
   function setSeparateValidator(enabled: boolean) {
     separateValidator = enabled;
-    if (!enabled) config!.remove(['models', 'validator']);
+    config!.setSeparateValidator(enabled);
   }
   function connectionLabel(role: Role) {
     const result = tests[role];
@@ -261,7 +326,13 @@
       key: 'agent_max_tool_calls',
       label: 'Tool calls per agent',
       value: 50,
-      hint: 'Maximum repository tool calls for each investigator or validator.',
+      hint: 'Maximum repository tool calls for each investigator or recheck.',
+    },
+    {
+      key: 'validator_max_tool_calls',
+      label: 'Tool calls per validator',
+      value: 12,
+      hint: 'Maximum repository tool calls for each finding check.',
     },
     {
       key: 'agent_max_seconds',
@@ -317,19 +388,16 @@
     kind="success"
   />{/if}
 {#if config && server}
-  <Tabs.Root
-    bind:value={tab}
-    onValueChange={(value) => {
-      if (value === 'models') separateValidator = !validatorInherits;
-    }}
-    ><Tabs.List class="tabs-list" aria-label="Settings sections"
-      >{#each tabs as item}<Tabs.Trigger
+  <Tabs.Root value={tab} onValueChange={selectTab}>
+    <Tabs.List class="tabs-list" aria-label="Settings sections">
+      {#each tabs as item}<Tabs.Trigger
           class="tab-trigger"
           value={item.toLowerCase()}
           disabled={config.errors.length > 0 && item !== 'Advanced' && item !== 'External'}
-          >{item}</Tabs.Trigger
-        >{/each}</Tabs.List
-    >
+        >
+          {item}
+        </Tabs.Trigger>{/each}
+    </Tabs.List>
     <Tabs.Content value="models">
       <div class="section-heading">
         <div>
@@ -339,73 +407,84 @@
             Embedding and reranker models are on the <button
               type="button"
               class="text-link"
-              onclick={() => (tab = 'retrieval')}>Retrieval tab</button
-            >.
+              onclick={() => selectTab('retrieval')}
+            >
+              Retrieval tab
+            </button>.
           </p>
         </div>
       </div>
-      <div class="model-grid">
-        {#each modelRoles as model}
-          {@const role = model.role}
-          <section class="model-card" aria-label={role}>
-            <div class="model-card-header">
-              <h3>
-                {model.label}
-                {#if role === 'validator' && validatorInherits}<span
-                    class="badge"
-                    style="margin-left: 8px">Inherits investigator</span
-                  >{/if}
-              </h3>
-              <p>
-                {model.description}
-              </p>
-              {#if role === 'validator'}
-                <div class="toggle-row">
-                  <div>
-                    <h3>Use a different validator</h3>
-                    <p>Otherwise, the same model is called in a fresh context.</p>
+      <ModelPresets
+        {config}
+        selected={server.default_preset}
+        onselect={editPreset}
+        onselectdefault={(name) => (server!.default_preset = name)}
+      />
+      {#key config.preset}<div class="model-grid">
+          {#each modelRoles as model}
+            {const role = $derived(model.role)}
+            <section class="model-card" aria-label={role}>
+              <div class="model-card-header">
+                <h3>
+                  {model.label}
+                  {#if role === 'validator' && validatorInherits}<span
+                      class="badge"
+                      style="margin-left: 8px"
+                    >
+                      Inherits investigator
+                    </span>{/if}
+                </h3>
+                <p>
+                  {model.description}
+                </p>
+                {#if role === 'validator'}
+                  <div class="toggle-row">
+                    <div>
+                      <h3>Use a different validator</h3>
+                      <p>Otherwise, the same model is called in a fresh context.</p>
+                    </div>
+                    <Toggle
+                      checked={separateValidator}
+                      label="Use a different validator model"
+                      onchange={setSeparateValidator}
+                    />
                   </div>
-                  <Toggle
-                    checked={separateValidator}
-                    label="Use a different validator model"
-                    onchange={setSeparateValidator}
-                  />
-                </div>
-              {/if}
-            </div>
-            {#if role !== 'validator' || separateValidator}
-              <ModelFields
-                {config}
-                {role}
-                {secrets}
-                {setKey}
-                removeKey={removeSecret}
-                models={modelLists[role] || []}
-                discover={() => void discover(role)}
-                listDisabled={dirty || !!busy}
-              />
-              <div class="model-footer">
-                <button
-                  class="button small"
-                  disabled={dirty || !!busy}
-                  onclick={() => void test(role)}
-                  >{busy === role ? 'Testing…' : 'Test connection'}</button
-                >{#if tests[role]}<Status
-                    status={tests[role]!.ok ? 'complete' : 'failed'}
-                    label={connectionLabel(role)}
-                  />{/if}
+                {/if}
               </div>
-              <FallbackModels
-                {config}
-                {role}
-                {secrets}
-                {setKey}
-                removeKey={removeSecret}
-                disabled={dirty || !!busy}
-              />
-            {/if}
-          </section>{/each}
-      </div>
+              {#if role !== 'validator' || separateValidator}
+                <ModelFields
+                  {config}
+                  {role}
+                  {secrets}
+                  {setKey}
+                  removeKey={removeSecret}
+                  models={modelLists[role] || []}
+                  discover={() => void discover(role)}
+                  listDisabled={dirty || !!busy}
+                />
+                <div class="model-footer">
+                  <button
+                    class="button small"
+                    disabled={dirty || !!busy}
+                    onclick={() => void test(role)}
+                  >
+                    {busy === role ? 'Testing…' : 'Test connection'}
+                  </button>{#if tests[role]}<Status
+                      status={tests[role]!.ok ? 'complete' : 'failed'}
+                      label={connectionLabel(role)}
+                    />{/if}
+                </div>
+                <FallbackModels
+                  {config}
+                  {role}
+                  {secrets}
+                  {setKey}
+                  removeKey={removeSecret}
+                  disabled={dirty || !!busy}
+                />
+              {/if}
+            </section>{/each}
+        </div>{/key}
       <p class="helper" style="margin-top: 16px">
         Tests and model lists use saved settings. Save changes first.
       </p>
@@ -417,23 +496,33 @@
           </div>
         </div>
         {#each envNames as name}
-          {@const source = keySource(name)}
+          {const source = $derived(keySource(name))}
           <div class="secret-row">
             <code>{name}</code><Status
               status={source === 'missing' ? 'partial' : 'complete'}
               label={source === 'missing'
                 ? 'Key not set'
                 : `Set in ${source}${source === 'dashboard' && secrets.find((secret) => secret.name === name)?.environment ? ' (overrides environment)' : ''}`}
-            /><button class="button small" onclick={() => setKey(name)}>Set key</button
-            >{#if source === 'dashboard'}<button
+            /><button class="button small" onclick={() => setKey(name)}>
+              Set key
+            </button>{#if source === 'dashboard'}<button
                 class="button ghost small"
                 disabled={!!busy}
-                onclick={() => void removeSecret(name)}>Remove</button
-              >{/if}
+                onclick={() => void removeSecret(name)}
+              >
+                Remove
+              </button>{/if}
           </div>{:else}<p class="helper">This configuration does not reference any keys.</p>{/each}
       </section>
     </Tabs.Content>
     <Tabs.Content value="fixes">
+      {#if config.presets().length}<p class="helper">
+          Fix model routes below belong to the {presetLabel(config.preset || primary)} models. Choose
+          which models to edit on the
+          <button type="button" class="text-link" onclick={() => selectTab('models')}>
+            Models tab
+          </button>.
+        </p>{/if}
       {#if fixSettings}<FixSettings
           data={fixSettings}
           {config}
@@ -446,8 +535,8 @@
           bind:valid={fixFormValid}
         />{/if}
     </Tabs.Content>
-    <Tabs.Content value="review"
-      ><section class="settings-section">
+    <Tabs.Content value="review">
+      <section class="settings-section">
         <div class="section-heading">
           <div>
             <h2>Review behavior</h2>
@@ -466,10 +555,9 @@
               options={triggers}
               onchange={(value) => (server!.default_trigger = value as Trigger)}
             />
-            <small
-              >Mention waits for a comment. Auto reviews new changes. Off stops reviews and
-              indexing.</small
-            >
+            <small>
+              Mention waits for a comment. Auto reviews new changes. Off stops reviews and indexing.
+            </small>
           </div>
           <div class="field">
             <label for="default-mode">Default mode</label>
@@ -479,9 +567,9 @@
               options={modes}
               onchange={(value) => (server!.default_mode = value as ReviewMode)}
             />
-            <small
-              >Quick uses a smaller budget. Standard uses your settings. Deep allows more time.</small
-            >
+            <small>
+              Quick uses a smaller budget. Standard uses your settings. Deep allows more time.
+            </small>
           </div>
           <div class="field">
             <label for="review-strategy">Strategy</label><SelectField
@@ -527,11 +615,11 @@
             onchange={(value) => config!.set(['review', 'guidance'], value)}
           />
           <small>{guidanceHint[isGuidanceMode(reviewGuidance) ? reviewGuidance : 'off']}</small>
-          <small
-            >Repositories can override this level in <a href="/repositories"
-              >Repositories → Review guidance</a
-            >.</small
-          >
+          <small>
+            Repositories can override this level in <a href="/repositories">
+              Repositories → Review guidance
+            </a>.
+          </small>
         </div>
         <div class="field" style="margin-top: 20px">
           <label for="review-notes">Review notes</label>
@@ -543,13 +631,16 @@
             placeholder="What should reviews focus on or ignore?"
             aria-describedby="review-notes-count"
             aria-invalid={reviewNotesTooLong}></textarea>
-          <small id="review-notes-count" style:color={reviewNotesTooLong ? 'var(--red)' : undefined}
-            >{reviewNotesCount} / {maxNotesCharacters} characters</small
-          >
           <small
-            >Notes apply at any level, including Off. Repositories can add notes in Repositories →
-            Review guidance.</small
+            id="review-notes-count"
+            style:color={reviewNotesTooLong ? 'var(--red)' : undefined}
           >
+            {reviewNotesCount} / {maxNotesCharacters} characters
+          </small>
+          <small>
+            Notes apply at any level, including Off. Repositories can add notes in Repositories →
+            Review guidance.
+          </small>
         </div>
         <div class="toggle-row" style="margin-top: 24px">
           <div>
@@ -596,23 +687,27 @@
             id="skip-authors"
             rows="3"
             value={server.skip_authors.join('\n')}
-            onchange={(event) => (server!.skip_authors = list(event.currentTarget.value))}
-          ></textarea><small
-            >One GitHub login per line. These authors are skipped only for automatic reviews.</small
-          >
+            oninput={(event) => (server!.skip_authors = list(event.currentTarget.value))}
+          ></textarea><small>
+            One GitHub login per line. These authors are skipped only for automatic reviews.
+          </small>
         </div>
-        {#if appSlug}<MentionCommands slug={appSlug} />{/if}
-      </section></Tabs.Content
-    >
-    <Tabs.Content value="budgets"
-      ><section class="settings-section">
+        {#if appSlug}<MentionCommands slug={appSlug} presets={config.presets()} />{/if}
+      </section>
+    </Tabs.Content>
+    <Tabs.Content value="budgets">
+      <section class="settings-section">
         <div class="section-heading">
           <div>
             <h2>Review limits</h2>
-            <p>A limit stops the affected stage and marks the review partial.</p>
             <p>
-              {#if config.get(['profiles', 'quick'], null) !== null}Quick uses the <code>quick</code
-                > profile from your configuration.
+              A limit stops the affected stage and marks the review partial, or failed if every
+              model call it made had failed.
+            </p>
+            <p>
+              {#if config.get(['profiles', 'quick'], null) !== null}Quick uses the <code>
+                  quick
+                </code> profile from your configuration.
               {:else}Quick: {quick.agent_max_tool_calls} tool calls and {minutes(
                   quick.agent_max_seconds,
                 )} min per agent, {minutes(quick.run_max_seconds)} min per review.{/if}
@@ -647,13 +742,13 @@
               value={config.get(['review', 'max_diff_bytes'], 200000)}
               oninput={(event) =>
                 setNumber(['review', 'max_diff_bytes'], event.currentTarget.valueAsNumber)}
-            /><small
-              >In bytes. Files that do not fit are left out and the review is marked partial.</small
-            >
+            /><small>
+              In bytes. Files that do not fit are left out and the review is marked partial.
+            </small>
           </div>
         </div>
-      </section></Tabs.Content
-    >
+      </section>
+    </Tabs.Content>
     <Tabs.Content value="retrieval">
       <section class="settings-section">
         <div class="section-heading">
@@ -670,7 +765,7 @@
           <Toggle
             checked={retrievalOn || false}
             label="Enable Vera retrieval"
-            onchange={(value) => config!.set(['vera', 'enabled'], value)}
+            onchange={(value) => config!.setRetrievalEnabled(value)}
           />
         </div>
         {#if retrievalOn}
@@ -680,7 +775,7 @@
               id="vera-backend"
               value={config.get(['vera', 'backend'], 'local')}
               options={backends}
-              onchange={(value) => config!.set(['vera', 'backend'], value)}
+              onchange={(value) => config!.setBackend(value)}
             />
             <small>Local embeddings do not need an API key.</small>
           </div>
@@ -703,8 +798,10 @@
                   <button
                     class="button small"
                     disabled={dirty || !!busy}
-                    onclick={() => void test('embedding')}>Test connection</button
+                    onclick={() => void test('embedding')}
                   >
+                    Test connection
+                  </button>
                   {#if tests.embedding}<Status
                       status={tests.embedding.ok ? 'complete' : 'failed'}
                       label={connectionLabel('embedding')}
@@ -724,8 +821,8 @@
       </section>
       <WebSearchFields {config} {secrets} {setKey} removeKey={removeSecret} />
     </Tabs.Content>
-    <Tabs.Content value="access"
-      ><section class="settings-section">
+    <Tabs.Content value="access">
+      <section class="settings-section">
         <div class="section-heading">
           <div>
             <h2>Access</h2>
@@ -738,28 +835,30 @@
               id="admins"
               rows="5"
               value={server.admins.join('\n')}
-              onchange={(event) => (server!.admins = list(event.currentTarget.value))}
-            ></textarea><small
-              >GitHub logins, one per line. Keep your own login to retain access.</small
-            >
+              oninput={(event) => (server!.admins = list(event.currentTarget.value))}
+            ></textarea><small>
+              GitHub logins, one per line. Keep your own login to retain access.
+            </small>
           </div>
           <div class="field">
             <label for="owners">Allowed owners</label><textarea
               id="owners"
               rows="5"
               value={server.allowed_owners.join('\n')}
-              onchange={(event) => (server!.allowed_owners = list(event.currentTarget.value))}
-            ></textarea><small
-              >GitHub user or organization logins, one per line. Environment owners are merged in by
-              the server.</small
-            >
+              oninput={(event) => (server!.allowed_owners = list(event.currentTarget.value))}
+            ></textarea><small>
+              GitHub user or organization logins, one per line. Environment owners are merged in by
+              the server without being written here.
+            </small>{#if envAllowedOwners.length}<small>
+                From server environment: <code>{envAllowedOwners.join(', ')}</code>
+              </small>{/if}
           </div>
         </div>
-      </section></Tabs.Content
-    >
+      </section>
+    </Tabs.Content>
     <Tabs.Content value="external"><ExternalSettings /></Tabs.Content>
-    <Tabs.Content value="advanced"
-      ><div class="section-heading">
+    <Tabs.Content value="advanced">
+      <div class="section-heading">
         <div>
           <h2>Configuration file</h2>
           <p>
@@ -768,16 +867,19 @@
           </p>
         </div>
         <div class="actions">
-          <button class="button small" onclick={validate}><Check size={14} />Validate YAML</button
-          ><button
+          <button class="button small" onclick={validate}>
+            <Check size={14} />Validate YAML
+          </button><button
             class="button small"
             disabled={!!busy ||
               !dirty ||
               config.errors.length > 0 ||
               !fixesValid ||
               reviewNotesTooLong}
-            onclick={save}><Save size={14} />Save</button
+            onclick={save}
           >
+            <Save size={14} />Save
+          </button>
         </div>
       </div>
       <label class="sr-only" for="yaml-editor">Review configuration YAML</label><textarea
@@ -792,11 +894,11 @@
           message={config.errors.join('\n')}
         />{/if}
       <div class="yaml-toolbar">
-        <span>revera.yaml</span><span
-          >Save validates endpoints, credentials, and the selected strategy.</span
-        >
-      </div></Tabs.Content
-    >
+        <span>revera.yaml</span><span>
+          Save validates endpoints, credentials, and the selected strategy.
+        </span>
+      </div>
+    </Tabs.Content>
   </Tabs.Root>
   {#if dirty}<div class="save-bar" role="status">
       <span>You have unsaved changes</span>
@@ -804,8 +906,10 @@
         <button class="button small" disabled={!!busy} onclick={discard}>Discard</button><button
           class="button primary small"
           disabled={!!busy || config.errors.length > 0 || !fixesValid || reviewNotesTooLong}
-          onclick={save}>{busy === 'save' ? 'Saving…' : 'Save changes'}</button
+          onclick={save}
         >
+          {busy === 'save' ? 'Saving…' : 'Save changes'}
+        </button>
       </div>
     </div>{/if}
 {:else if loading}<div class="loading" role="status">Loading settings…</div>{:else}<ExternalSettings

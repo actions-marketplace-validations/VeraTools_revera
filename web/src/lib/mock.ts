@@ -1,5 +1,5 @@
 import { parseDocument } from 'yaml';
-import { mockFixRequest, updateMockFix } from './mock-fixes';
+import { mockFixRequest, setMockFixDeliveryRecord, updateMockFix } from './mock-fixes';
 import { applyMockGuidance, mockGuidanceNotes, mockGuidanceRequest } from './mock-guidance';
 import { mockPullRequest, annotatePullJob } from './mock-pulls';
 import { mockPlaybookRequest } from './mock-playbook';
@@ -231,6 +231,7 @@ let repos: Repository[] = [
     mode: 'standard',
     trigger_override: null,
     mode_override: null,
+    preset_override: null,
     has_override: false,
     index: { state: 'ready', updated_at: ago(34) },
     last_job: jobs[0],
@@ -250,6 +251,7 @@ let repos: Repository[] = [
     mode: 'quick',
     trigger_override: 'auto',
     mode_override: 'quick',
+    preset_override: null,
     has_override: true,
     index: { state: 'ready', updated_at: ago(68) },
     last_job: jobs[3],
@@ -269,6 +271,7 @@ let repos: Repository[] = [
     mode: 'deep',
     trigger_override: null,
     mode_override: 'deep',
+    preset_override: null,
     has_override: false,
     index: { state: 'building' },
     last_job: jobs[2],
@@ -288,6 +291,7 @@ let repos: Repository[] = [
     mode: 'standard',
     trigger_override: 'off',
     mode_override: null,
+    preset_override: null,
     has_override: false,
     index: { state: 'none' },
     pushed_at: ago(45 * 1440),
@@ -306,6 +310,7 @@ let repos: Repository[] = [
     mode: 'standard',
     trigger_override: 'auto',
     mode_override: null,
+    preset_override: null,
     has_override: false,
     index: { state: 'none', retry_at: new Date(Date.now() + 5 * 60000).toISOString() },
     pushed_at: ago(10 * 1440),
@@ -325,6 +330,7 @@ let repos: Repository[] = [
       mode: i === 0 ? 'deep' : 'standard',
       trigger_override: i === 6 ? 'off' : i === 3 ? 'auto' : null,
       mode_override: i === 0 ? 'deep' : null,
+      preset_override: null,
       has_override: i === 0,
       index: {
         state: i === 6 ? 'none' : 'ready',
@@ -378,6 +384,7 @@ review:
 
 budget:
   agent_max_tool_calls: 50
+  validator_max_tool_calls: 12
   agent_max_seconds: 900
   run_max_requests: 300
   run_max_seconds: 1800
@@ -443,20 +450,34 @@ const secretValues = new Map<string, string>();
 let setupAuthorized = true;
 let signedIn = true;
 const listeners = new Set<
-  (event: 'job' | 'repos' | 'fix', payload?: JobSummary | FixSummary) => void
+  (event: 'job' | 'repos' | 'fix' | 'resync', payload?: JobSummary | FixSummary) => void
 >();
 export function subscribeMock(
-  listener: (event: 'job' | 'repos' | 'fix', payload?: JobSummary | FixSummary) => void,
+  listener: (event: 'job' | 'repos' | 'fix' | 'resync', payload?: JobSummary | FixSummary) => void,
 ) {
   listeners.add(listener);
   return () => {
     listeners.delete(listener);
   };
 }
-const emit = (event: 'job' | 'repos' | 'fix', payload?: JobSummary | FixSummary) =>
+const emit = (event: 'job' | 'repos' | 'fix' | 'resync', payload?: JobSummary | FixSummary) =>
   listeners.forEach((listener) => listener(event, payload));
 export function setMockFixState(id: string, state: FixState, progress: string | null = null) {
   updateMockFix(id, state, progress, (fix) => emit('fix', fix));
+}
+// Change delivery metadata; notify=false leaves the change for a resync to pick up.
+export function setMockFixDelivery(
+  id: string,
+  state: FixState,
+  delivery: Parameters<typeof setMockFixDeliveryRecord>[2],
+  notify = true,
+) {
+  const fix = setMockFixDeliveryRecord(id, state, delivery);
+  if (notify) emit('fix', fix);
+}
+// Mirrors the server's `resync` SSE event after a lagged receiver.
+export function emitMockResync() {
+  emit('resync');
 }
 export function setMockStage(next: SetupStage, authorized = true) {
   stage = next;
@@ -483,12 +504,25 @@ function references() {
       settings.secrets.push({ name, source: 'missing', environment: false });
 }
 let jobSequence = 0;
+function defaultPreset() {
+  const presets = parseDocument(settings.yaml).toJS()?.model_presets ?? {};
+  const name = settings.server.default_preset;
+  if (name && name in presets) return name;
+  return Object.keys(presets).length ? 'primary' : undefined;
+}
+function checkPreset(preset?: string | null) {
+  const presets = parseDocument(settings.yaml).toJS()?.model_presets ?? {};
+  if (preset && preset !== 'primary' && !(preset in presets))
+    throw new Error(`Unknown model preset "${preset}".`);
+}
 function enqueue(
   repo: string,
   pr?: number,
   mode?: ReviewMode | null,
   trigger: JobSummary['trigger'] = 'manual',
+  preset?: string | null,
 ) {
+  checkPreset(preset);
   const repository = repos.find((item) => item.full_name === repo);
   if (repository?.trigger === 'off') throw new Error('Reviews are off for this repository.');
   const job: JobSummary = {
@@ -501,6 +535,7 @@ function enqueue(
     kind: pr ? 'review' : 'index',
     trigger,
     mode: mode || repository?.mode || settings.server.default_mode,
+    preset: pr ? preset || settings.server.repos[repo]?.preset || defaultPreset() : undefined,
     status: 'queued',
     findings: { total: 0, high: 0, medium: 0, low: 0 },
     queued_at: ago(0),
@@ -527,7 +562,13 @@ function externalTarget(url: string) {
     throw new Error('Use https://github.com/OWNER/REPO/pull/NUMBER');
   return { repo: match[1], number: Number(match[2]) };
 }
-function externalEnqueue(url: string, mode: ReviewMode, trigger: JobSummary['trigger'] = 'manual') {
+function externalEnqueue(
+  url: string,
+  mode: ReviewMode,
+  trigger: JobSummary['trigger'] = 'manual',
+  preset?: string | null,
+) {
+  checkPreset(preset);
   const target = externalTarget(url);
   const job: JobSummary = {
     id: `external-${++jobSequence}`,
@@ -540,6 +581,7 @@ function externalEnqueue(url: string, mode: ReviewMode, trigger: JobSummary['tri
     kind: 'review',
     trigger,
     mode,
+    preset: preset || defaultPreset(),
     status: 'queued',
     pr_url: url,
     head_sha: 'a'.repeat(40),
@@ -568,7 +610,14 @@ async function externalRequest(
       incomplete: false,
     };
   } else if (path === '/api/external/reviews') {
-    value = { id: externalEnqueue(String(data?.url), data?.mode as ReviewMode).id };
+    value = {
+      id: externalEnqueue(
+        String(data?.url),
+        data?.mode as ReviewMode,
+        'manual',
+        data?.preset as string,
+      ).id,
+    };
   } else if (path === '/api/external/tracking') {
     if (method === 'POST') {
       if (!settings.server.external.tracking_enabled)
@@ -647,6 +696,9 @@ export async function mockRequest(path: string, method: string, body?: unknown):
       authenticated: signedIn,
       user: signedIn ? { login: 'alex', avatar_url: '/avatar.svg' } : undefined,
       csrf: 'mock-csrf',
+      version: signedIn ? '0.18.3' : undefined,
+      app_name: signedIn ? 'Revera' : undefined,
+      app_slug: signedIn ? 'revera-northstar' : undefined,
       setup: {
         stage,
         public_url: 'https://revera.northstar.example.com',
@@ -714,7 +766,7 @@ export async function mockRequest(path: string, method: string, body?: unknown):
           ok: true,
           checked_at: ago(12),
         })),
-        vera: { enabled: true, version: '2.4.1' },
+        vera: { enabled: true, version: '2.6.0' },
       },
       queue: {
         running: jobs.filter((job) => job.status === 'running'),
@@ -781,9 +833,22 @@ export async function mockRequest(path: string, method: string, body?: unknown):
     if (jobMatch[2] === 'rerun') {
       if (job.source === 'external')
         return {
-          id: externalEnqueue(job.pr_url!, (data?.mode as ReviewMode) || job.mode, 'rerun').id,
+          id: externalEnqueue(
+            job.pr_url!,
+            (data?.mode as ReviewMode) || job.mode,
+            'rerun',
+            data?.preset as string,
+          ).id,
         };
-      return { id: enqueue(job.repo, job.pr, data?.mode as ReviewMode | null, 'rerun').id };
+      return {
+        id: enqueue(
+          job.repo,
+          job.pr,
+          data?.mode as ReviewMode | null,
+          'rerun',
+          data?.preset as string,
+        ).id,
+      };
     }
     if (jobMatch[2] === 'cancel') {
       job.status = 'cancelled';
@@ -939,7 +1004,7 @@ _Timing: total 182s · index 0.1s · lanes 112s · validation 68s (p50 16s, p95 
       !names.length ||
       names.length > 1000 ||
       !data ||
-      !('trigger' in data || 'mode' in data)
+      !('trigger' in data || 'mode' in data || 'preset' in data)
     )
       throw new Error('Choose 1–1000 repositories and at least one setting.');
     if (names.some((name) => !repos.some((repo) => repo.full_name === name)))
@@ -957,6 +1022,7 @@ _Timing: total 182s · index 0.1s · lanes 112s · validation 68s (p50 16s, p95 
       const override = { ...settings.server.repos[name] };
       if ('trigger' in data) override.trigger = data.trigger as Trigger | null;
       if ('mode' in data) override.mode = data.mode as ReviewMode | null;
+      if ('preset' in data) override.preset = data.preset as string | null;
       settings.server.repos[name] = override;
     }
     syncRepos();
@@ -975,6 +1041,7 @@ _Timing: total 182s · index 0.1s · lanes 112s · validation 68s (p50 16s, p95 
       if (data) applyMockGuidance(override, data);
       if (data && 'trigger' in data) override.trigger = data.trigger as Trigger | null;
       if (data && 'mode' in data) override.mode = data.mode as ReviewMode | null;
+      if (data && 'preset' in data) override.preset = data.preset as string | null;
       settings.server.repos[name] = override;
       syncRepos();
       emit('repos');
@@ -987,7 +1054,15 @@ _Timing: total 182s · index 0.1s · lanes 112s · validation 68s (p50 16s, p95 
       return;
     }
     if (repoMatch[4]) {
-      return { id: enqueue(name, Number(repoMatch[4]), data?.mode as ReviewMode | null).id };
+      return {
+        id: enqueue(
+          name,
+          Number(repoMatch[4]),
+          data?.mode as ReviewMode | null,
+          'manual',
+          data?.preset as string,
+        ).id,
+      };
     }
     if (repoMatch[3] === 'pulls')
       return [
@@ -1012,7 +1087,11 @@ _Timing: total 182s · index 0.1s · lanes 112s · validation 68s (p50 16s, p95 
   }
   if (url.pathname === '/api/settings') {
     references();
-    return structuredClone(settings);
+    return structuredClone({
+      ...settings,
+      effective_allowed_owners: [...settings.server.allowed_owners],
+      env_allowed_owners: [],
+    });
   }
   if (url.pathname === '/api/settings/config') {
     const doc = parseDocument(String(data?.yaml));
@@ -1023,7 +1102,13 @@ _Timing: total 182s · index 0.1s · lanes 112s · validation 68s (p50 16s, p95 
   }
   if (url.pathname === '/api/settings/server') {
     if (method === 'GET') return structuredClone(settings.server);
-    settings.server = structuredClone(body) as Settings['server'];
+    const patch = structuredClone(body) as Partial<Settings['server']>;
+    settings.server = {
+      ...settings.server,
+      ...patch,
+      external: patch.external ?? settings.server.external,
+      repos: patch.repos ?? settings.server.repos,
+    };
     syncRepos();
     emit('repos');
     return;
@@ -1046,14 +1131,33 @@ _Timing: total 182s · index 0.1s · lanes 112s · validation 68s (p50 16s, p95 
   if (url.pathname === '/api/settings/test') {
     if (data?.fallback !== undefined) {
       const doc = parseDocument(settings.yaml);
+      const block =
+        data.preset && data.preset !== 'primary' ? ['model_presets', data.preset] : ['models'];
       const role =
-        data.role === 'validator' && !doc.hasIn(['models', 'validator'])
+        data.role === 'validator' && !doc.hasIn([...block, 'validator'])
           ? 'investigator'
           : String(data.role);
-      if (!doc.hasIn(['models', role, 'fallback', Number(data.fallback)]))
+      if (!doc.hasIn([...block, role, 'fallback', Number(data.fallback)]))
         throw new Error('Fallback model index is out of range.');
-    } else if (data?.role === 'investigator' || data?.role === 'validator') stage = 'done';
+    } else if (
+      (data?.role === 'investigator' || data?.role === 'validator') &&
+      (!data.preset || data.preset === (defaultPreset() ?? 'primary'))
+    )
+      stage = 'done';
     return { ok: true, latency_ms: 342 };
+  }
+  if (url.pathname === '/api/model-presets') {
+    const names = Object.keys(parseDocument(settings.yaml).toJS()?.model_presets ?? {});
+    const presets = names.length ? [...names, 'primary'] : [];
+    return {
+      presets,
+      default: defaultPreset() ?? 'primary',
+      repos: Object.fromEntries(
+        Object.entries(settings.server.repos).flatMap(([repo, { preset }]) =>
+          preset && presets.includes(preset) ? [[repo, preset]] : [],
+        ),
+      ),
+    };
   }
   if (url.pathname === '/api/settings/models')
     return { models: ['model-large', 'model-small', 'model-alternative'] };
@@ -1065,6 +1169,7 @@ function syncRepos() {
     const override = settings.server.repos[repo.full_name];
     repo.trigger_override = override?.trigger ?? null;
     repo.mode_override = override?.mode ?? null;
+    repo.preset_override = override?.preset ?? null;
     repo.trigger = repo.trigger_override ?? settings.server.default_trigger;
     repo.mode = repo.mode_override ?? settings.server.default_mode;
     repo.guidance = override?.guidance ?? null;

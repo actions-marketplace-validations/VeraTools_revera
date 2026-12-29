@@ -1,14 +1,18 @@
 use super::make_client;
 use crate::agent::{AgentBudget, AgentRun, StopReason, run_agent_checked};
-use crate::config::Config;
+use crate::config::{Config, ReasoningEffort};
 use crate::diff::DiffSet;
 use crate::findings::{Finding, ValidationStatus, Verdict};
 use crate::prompts;
-use crate::provider::{LedgerHandle, ToolSpec};
+use crate::provider::{
+    ChatMessage, Completion, LedgerHandle, ModelClient, ProviderError, ToolSpec,
+};
 use crate::timing::Recorder;
 use crate::tools::{ToolBox, terminal_submit_verdict_spec};
+use futures_util::stream::{FuturesUnordered, StreamExt};
+use std::collections::HashMap;
 use std::sync::Arc;
-use tokio::sync::Semaphore;
+use tokio::sync::{Semaphore, watch};
 
 fn validator_budget_at(
     max_tool_calls: u32,
@@ -80,6 +84,118 @@ fn neutralize_intent_tags(s: &str) -> String {
         .into_owned()
 }
 
+/// Lines read around each cited range.
+const CITED_CONTEXT: u32 = 40;
+/// Cited ranges sent up front, the finding's own location included.
+const CITED_RANGES: usize = 4;
+/// Time allowed for reading them; a slow read falls back to the agent's tools.
+const CITED_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// Current head code at the locations the candidate cites, so the validator
+/// does not spend turns fetching them. It is read through the toolbox, which
+/// applies the content exclusions; the candidate's own notes are not evidence.
+async fn cited_code(tb: &ToolBox, cand: &Finding) -> String {
+    let mut ranges: Vec<(String, u32, u32, u32)> = Vec::new();
+    let own = (cand.file.clone(), cand.start_line, cand.end_line);
+    let cited = cand.supporting_evidence.iter().map(|e| {
+        (
+            e.path.clone(),
+            e.start_line,
+            Some(e.end_line.max(e.start_line)),
+        )
+    });
+    for (path, start, end) in std::iter::once(own).chain(cited) {
+        let lo = start.saturating_sub(CITED_CONTEXT).max(1);
+        let hi = end
+            .unwrap_or(start)
+            .clamp(start, start.saturating_add(80))
+            .saturating_add(CITED_CONTEXT);
+        if let Some(r) = ranges
+            .iter_mut()
+            .find(|r| r.0 == path && lo <= r.2.saturating_add(1) && r.1 <= hi.saturating_add(1))
+        {
+            r.1 = r.1.min(lo);
+            r.2 = r.2.max(hi);
+        } else if ranges.len() < CITED_RANGES {
+            ranges.push((path, lo, hi, start));
+        }
+    }
+    let mut out = String::from(
+        "\n\nCode at the cited locations (read from the PR head for you; no need to read these lines again unless an excerpt is truncated or failed):",
+    );
+    for (path, mut lo, hi, cited) in ranges {
+        let read = |from: u32| {
+            let args = serde_json::json!({"path": path, "start_line": from, "end_line": hi});
+            tb.call("read_file", args)
+        };
+        let mut text = read(lo).await;
+        // Long leading context can use up the output limit before the cited line.
+        let shown = |t: &str| t.lines().any(|l| l.starts_with(&format!("{cited}| ")));
+        if cited > lo && !shown(&text) {
+            let from_cited = read(cited).await;
+            if shown(&from_cited) {
+                (lo, text) = (cited, from_cited);
+            }
+        }
+        out.push_str(&format!("\n\n{path}:{lo}-{hi}\n{text}"));
+    }
+    out
+}
+
+/// The file's whole diff, or above `max_bytes` only the hunks around the lines
+/// the candidate cites: the investigator can reach a file of any size.
+fn bounded_excerpt(diff: &DiffSet, cand: &Finding, full: &Arc<str>, max_bytes: usize) -> Arc<str> {
+    if full.len() <= max_bytes {
+        return full.clone();
+    }
+    let mut lines = vec![cand.start_line];
+    let evidence = cand.supporting_evidence.iter();
+    for e in evidence.filter(|e| e.path == cand.file) {
+        if !lines.contains(&e.start_line) && lines.len() < CITED_RANGES {
+            lines.push(e.start_line);
+        }
+    }
+    Arc::from(diff.excerpt_around(&cand.file, &lines, max_bytes))
+}
+
+/// Shortest shared opening message worth waiting for, about 1,000 tokens.
+const SHARED_MIN_BYTES: usize = 4096;
+/// Longest a validator waits for another one to cache their shared opening.
+const SHARED_WAIT: std::time::Duration = std::time::Duration::from_secs(20);
+
+/// Drops `pending` once the first reply is in: from then on the provider has
+/// the opening messages cached. A run that ends without a reply drops it too.
+struct FirstReply {
+    inner: Arc<dyn ModelClient>,
+    pending: std::sync::Mutex<Option<watch::Sender<()>>>,
+}
+
+#[async_trait::async_trait]
+impl ModelClient for FirstReply {
+    async fn complete(
+        &self,
+        messages: &[ChatMessage],
+        tools: &[ToolSpec],
+    ) -> Result<Completion, ProviderError> {
+        let reply = self.inner.complete(messages, tools).await;
+        self.pending.lock().unwrap().take();
+        reply
+    }
+    async fn complete_capped(
+        &self,
+        messages: &[ChatMessage],
+        tools: &[ToolSpec],
+        cap: ReasoningEffort,
+    ) -> Result<Completion, ProviderError> {
+        let reply = self.inner.complete_capped(messages, tools, cap).await;
+        self.pending.lock().unwrap().take();
+        reply
+    }
+    fn route_label(&self) -> String {
+        self.inner.route_label()
+    }
+}
+
 /// Run one fresh-context validator agent per candidate, bounded by a
 /// concurrency semaphore. Failures mark the candidate uncertain; returns
 /// Some(partial_reason) when any candidate could not be conclusively validated.
@@ -106,59 +222,121 @@ pub async fn validate_candidates(
         candidate.suggestion = None;
         candidate.validated_fix = None;
     }
-    let sem = Arc::new(Semaphore::new(cfg.review.concurrency.max(1)));
-    let mut set = tokio::task::JoinSet::new();
-    let mut skipped_from = None;
-    for (i, c) in candidates.iter().enumerate() {
-        if std::time::Instant::now() >= deadline {
-            skipped_from = Some(i);
-            break;
-        }
-        let sem = sem.clone();
-        let cfg_models = cfg.effective_validator().clone();
-        let ledger = ledger.clone();
-        let tb = Arc::new(toolbox.for_validation());
-        let diff = diff.clone();
-        let budget = cfg.budget.clone();
-        let retries = cfg.budget.retries;
-        let max_req = cfg.budget.run_max_requests;
-        let system = format!("{system_prompt}{}", toolbox.guidance_prompt());
-        let intent = intent.to_string();
-        let terminal = terminal.clone();
-        let role = role.to_string();
-        let cand = c.clone();
-        let checklist = if recheck {
-            String::new()
-        } else {
-            class_checklist(&cfg.playbook, &cand.category)
-        };
-        let cand_id = c.id();
-        let excerpt = diff.file_excerpt(&cand.file);
-        let cache_key = super::cache_key(cfg, strategy_name, &role, Some(&cand.file));
-        // create the client in candidate order (before the semaphore race)
-        // so scripted validators are matched to candidates deterministically
-        let client = make_client(
-            &cfg_models,
-            &role,
-            Some(cache_key),
-            ledger,
-            max_req,
-            retries,
-            &terminal.name,
-        );
-        set.spawn(async move {
-            let queued_at = std::time::Instant::now();
-            let _permit = sem.acquire().await.unwrap();
-            let exec_start = std::time::Instant::now();
-            let queue_ms = exec_start.duration_since(queued_at).as_millis() as u64;
-            let agent_budget = match validator_budget_at(
-                budget.agent_max_tool_calls,
-                budget.agent_max_seconds,
-                std::time::Instant::now(),
-                deadline,
-            ) {
-                Some(budget) => budget,
-                None => {
+    let cfg_models = cfg.effective_validator().clone();
+    let validation_tb = Arc::new(toolbox.for_validation());
+    let system: Arc<str> = Arc::from(format!("{system_prompt}{}", toolbox.guidance_prompt()));
+    let fingerprint = serde_json::to_string(&cfg.review_fingerprint(strategy_name))
+        .expect("serializing a JSON value cannot fail");
+    let retries = cfg.budget.retries;
+    let max_req = cfg.budget.run_max_requests;
+    let budget_cfg = cfg.budget.clone();
+    // Rechecks also have to trace later changes, so they keep the full budget.
+    let max_tool_calls = if recheck {
+        budget_cfg.agent_max_tool_calls
+    } else {
+        budget_cfg.validator_tool_calls()
+    };
+    let mut excerpts: HashMap<&str, Arc<str>> = HashMap::new();
+    for c in candidates.iter() {
+        excerpts
+            .entry(c.file.as_str())
+            .or_insert_with(|| Arc::from(diff.file_excerpt(&c.file)));
+    }
+    let kind = if recheck { "diff" } else { "diff excerpt" };
+    let caches = cfg_models.routes().any(|route| route.cache);
+    let mut leaders: HashMap<String, watch::Receiver<()>> = HashMap::new();
+    let candidate_items: Vec<_> = candidates
+        .iter()
+        .enumerate()
+        .map(|(i, c)| {
+            let checklist = if recheck {
+                String::new()
+            } else {
+                class_checklist(&cfg.playbook, &c.category)
+            };
+            let full = &excerpts[c.file.as_str()];
+            let excerpt = bounded_excerpt(diff, c, full, cfg.review.max_diff_bytes);
+            let cache_key = super::cache_key_from_fingerprint(&fingerprint, role, Some(&c.file));
+            let shared = format!("{intent}PR {kind} for {}:\n\n{excerpt}", c.file);
+            let (mut first, mut wait) = (None, None);
+            if caches && shared.len() >= SHARED_MIN_BYTES {
+                wait = leaders.get(&shared).cloned();
+                if wait.is_none() {
+                    let (tx, rx) = watch::channel(());
+                    leaders.insert(shared.clone(), rx);
+                    first = Some(tx);
+                }
+            }
+            let turn = (first, wait);
+            (i, c.clone(), c.id(), shared, checklist, cache_key, turn)
+        })
+        .collect();
+
+    // Clients are created in candidate order, which keeps scripted validators
+    // deterministic. Slots go out in that order too, except that a candidate
+    // waiting for its file's first validator does not hold one. `queue_ms`
+    // covers both waits; the budget starts once a candidate has its slot.
+    let slots = Arc::new(Semaphore::new(cfg.review.concurrency.max(1)));
+    let queued_at = std::time::Instant::now();
+    let lane_futs = candidate_items.into_iter().map(
+        |(i, cand, cand_id, shared, checklist, cache_key, (first, wait))| {
+            let created_at = std::time::Instant::now();
+            let over_budget = ledger.request_count() >= max_req;
+            let pre_budget = if over_budget {
+                None
+            } else {
+                validator_budget_at(
+                    max_tool_calls,
+                    budget_cfg.agent_max_seconds,
+                    created_at,
+                    deadline,
+                )
+            };
+            let client = if pre_budget.is_some() {
+                Some(make_client(
+                    &cfg_models,
+                    role,
+                    Some(cache_key),
+                    ledger.clone(),
+                    max_req,
+                    retries,
+                    &terminal.name,
+                ))
+            } else {
+                None
+            };
+            let tb = validation_tb.clone();
+            let system = system.clone();
+            let terminal = terminal.clone();
+            let budget_cfg = budget_cfg.clone();
+            let ledger = ledger.clone();
+            let slots = slots.clone();
+            async move {
+                if let Some(mut leader) = wait {
+                    let limit = deadline.min(std::time::Instant::now() + SHARED_WAIT);
+                    let _ = tokio::time::timeout_at(limit.into(), leader.changed()).await;
+                }
+                let _slot = slots.acquire_owned().await.expect("never closed");
+                let exec_start = std::time::Instant::now();
+                let queue_ms = exec_start.duration_since(queued_at).as_millis() as u64;
+                if ledger.request_count() >= max_req {
+                    return (
+                        i,
+                        Err(crate::provider::ProviderError::BudgetExhausted),
+                        cand_id,
+                        exec_start,
+                        queue_ms,
+                        false,
+                    );
+                }
+                let Some(agent_budget) = pre_budget.and_then(|_| {
+                    validator_budget_at(
+                        max_tool_calls,
+                        budget_cfg.agent_max_seconds,
+                        exec_start,
+                        deadline,
+                    )
+                }) else {
                     return (
                         i,
                         Ok(AgentRun {
@@ -173,66 +351,71 @@ pub async fn validate_candidates(
                         queue_ms,
                         true,
                     );
-                }
-            };
-            let client = match client {
-                Ok(c) => c,
-                Err(e) => return (i, Err(e), cand_id, exec_start, queue_ms, false),
-            };
-            let user = if recheck {
-                format!(
-                    "{intent}PR diff for {}:\n\n{}\n\nPrior finding to recheck:\n{}",
-                    cand.file,
-                    excerpt,
-                    serde_json::to_string_pretty(&cand).unwrap_or_default()
+                };
+                let client = match client.expect("client built when pre_budget is Some") {
+                    Ok(inner) => FirstReply {
+                        inner,
+                        pending: std::sync::Mutex::new(first),
+                    },
+                    Err(e) => return (i, Err(e), cand_id, exec_start, queue_ms, false),
+                };
+                let label = if recheck {
+                    "Prior finding to recheck"
+                } else {
+                    "Candidate finding"
+                };
+                let finding = serde_json::to_string_pretty(&cand).unwrap_or_default();
+                let user = format!("{label}:\n{finding}{checklist}");
+                let user = if recheck {
+                    user
+                } else {
+                    let limit = deadline.min(std::time::Instant::now() + CITED_TIMEOUT);
+                    let code = tokio::time::timeout_at(limit.into(), cited_code(&tb, &cand));
+                    format!("{user}{}", code.await.unwrap_or_default())
+                };
+                let run = match tokio::time::timeout_at(
+                    deadline.into(),
+                    run_agent_checked(
+                        &client,
+                        &system,
+                        &[&shared, &user],
+                        &tb,
+                        &terminal,
+                        &agent_budget,
+                        &verdict_terminal_check,
+                    ),
                 )
-            } else {
-                format!(
-                    "{intent}PR diff excerpt for {}:\n\n{}\n\nCandidate finding:\n{}",
-                    cand.file,
-                    excerpt,
-                    serde_json::to_string_pretty(&cand).unwrap_or_default()
-                )
-            } + &checklist;
-            let run = run_agent_checked(
-                client.as_ref(),
-                &system,
-                &user,
-                &tb,
-                &terminal,
-                &agent_budget,
-                &verdict_terminal_check,
-            )
-            .await;
-            (i, run, cand_id, exec_start, queue_ms, false)
-        });
-    }
-    if let Some(from) = skipped_from {
-        for c in candidates.iter_mut().skip(from) {
-            timing.record(
-                phase_name,
-                &c.id(),
-                std::time::Instant::now(),
-                wall,
-                "skipped",
-            );
-            c.validation_status = Some(ValidationStatus::Uncertain);
-            c.rationale = Some("run time budget exhausted".into());
-        }
-    }
-    let mut clean = skipped_from.is_none();
-    let mut reason = skipped_from.map(|_| "run time budget exhausted".to_string());
-    while let Some(res) = set.join_next().await {
-        let (i, run, cand_id, exec_start, queue_ms, skipped) =
-            res.expect("validator task panicked");
+                .await
+                {
+                    Ok(run) => run,
+                    Err(_) => Ok(AgentRun {
+                        final_call: None,
+                        transcript_len: 0,
+                        tool_calls: 0,
+                        stopped: StopReason::TimeBudget,
+                        repaired: false,
+                    }),
+                };
+                (i, run, cand_id, exec_start, queue_ms, false)
+            }
+        },
+    );
+    let mut stream = lane_futs.collect::<FuturesUnordered<_>>();
+    let mut clean = true;
+    let mut reason: Option<String> = None;
+    let mut pending_suggestions: Vec<(usize, crate::findings::Suggestion)> = Vec::new();
+    while let Some((i, run, cand_id, exec_start, queue_ms, skipped)) = stream.next().await {
         let cand = &mut candidates[i];
         // only this run's verdict may approve a remedy
         cand.validated_fix = None;
         let outcome: String = if skipped {
-            // the deadline passed while this task queued on the semaphore
             clean = false;
             reason = Some("run time budget exhausted".into());
-            cand.validation_status = Some(ValidationStatus::Uncertain);
+            // For rechecks, leave validation_status as None so prior Open
+            // findings are preserved rather than demoted/deleted on timeout.
+            if !recheck {
+                cand.validation_status = Some(ValidationStatus::Uncertain);
+            }
             cand.rationale = Some("run time budget exhausted".into());
             "skipped".to_string()
         } else {
@@ -255,25 +438,21 @@ pub async fn validate_candidates(
                             }
                             if let Some(l) = v.start_line {
                                 cand.start_line = l;
+                                if v.end_line.is_none() {
+                                    cand.end_line = None;
+                                }
                             }
                             if let Some(l) = v.end_line {
                                 cand.end_line = Some(l);
                             }
-                            cand.validated_fix = approved_fix;
-                            if let Some(suggestion) = v.suggestion.as_ref()
-                                && let Some(head) = toolbox.reviewed_head()
-                                && let Ok(Some(bytes)) = crate::git::read_blob(
-                                    &toolbox.repo_root,
-                                    head,
-                                    &cand.file,
-                                    4 * 1024 * 1024,
-                                )
-                                .await
-                                && let Ok(text) = std::str::from_utf8(&bytes)
+                            if let Some(end) = cand.end_line
+                                && end < cand.start_line
                             {
-                                cand.suggestion = crate::findings::checked_suggestion(
-                                    cand, suggestion, diff, text,
-                                );
+                                cand.end_line = None;
+                            }
+                            cand.validated_fix = approved_fix;
+                            if let Some(suggestion) = v.suggestion {
+                                pending_suggestions.push((i, suggestion));
                             }
                             cand.rationale = Some(v.rationale);
                             if v.validation_status == ValidationStatus::Accepted {
@@ -284,7 +463,9 @@ pub async fn validate_candidates(
                         }
                         Err(e) => {
                             clean = false;
-                            cand.validation_status = Some(ValidationStatus::Uncertain);
+                            if !recheck {
+                                cand.validation_status = Some(ValidationStatus::Uncertain);
+                            }
                             cand.rationale =
                                 Some(format!("validator returned malformed verdict: {e}"));
                             "error:malformed verdict".to_string()
@@ -297,7 +478,9 @@ pub async fn validate_candidates(
                 }) => {
                     clean = false;
                     reason = Some("run time budget exhausted".into());
-                    cand.validation_status = Some(ValidationStatus::Uncertain);
+                    if !recheck {
+                        cand.validation_status = Some(ValidationStatus::Uncertain);
+                    }
                     cand.rationale = Some("run time budget exhausted".into());
                     "timeout".to_string()
                 }
@@ -306,7 +489,9 @@ pub async fn validate_candidates(
                     ..
                 }) => {
                     clean = false;
-                    cand.validation_status = Some(ValidationStatus::Uncertain);
+                    if !recheck {
+                        cand.validation_status = Some(ValidationStatus::Uncertain);
+                    }
                     cand.rationale = Some(format!(
                         "validator unavailable: {:?}",
                         StopReason::ToolBudget
@@ -315,19 +500,55 @@ pub async fn validate_candidates(
                 }
                 Ok(AgentRun { stopped, .. }) => {
                     clean = false;
-                    cand.validation_status = Some(ValidationStatus::Uncertain);
-                    cand.rationale = Some(format!("validator unavailable: {stopped:?}"));
-                    format!("error:{stopped:?}")
+                    if !recheck {
+                        cand.validation_status = Some(ValidationStatus::Uncertain);
+                    }
+                    cand.rationale = Some(format!("validator unavailable: {stopped}"));
+                    if let StopReason::ProviderError(why) = stopped {
+                        reason.get_or_insert_with(|| format!("validator stopped early: {why}"));
+                    }
+                    format!(
+                        "error:{}",
+                        crate::text::excerpt_bytes(&stopped.to_string(), 60)
+                    )
                 }
                 Err(e) => {
                     clean = false;
-                    cand.validation_status = Some(ValidationStatus::Uncertain);
+                    if !recheck {
+                        cand.validation_status = Some(ValidationStatus::Uncertain);
+                    }
                     cand.rationale = Some(format!("validator unavailable: {e}"));
                     format!("error:{}", crate::text::excerpt_bytes(&e.to_string(), 60))
                 }
             }
         };
         timing.record_queued(phase_name, &cand_id, exec_start, queue_ms, wall, &outcome);
+    }
+    // Check optional suggestions after all validators finish so git blob reads
+    // never pause in-flight futures or inflate timings.
+    if let Some(head) = toolbox.reviewed_head() {
+        let mut head_blobs: HashMap<String, Option<String>> = HashMap::new();
+        for (i, suggestion) in pending_suggestions {
+            let cand = &mut candidates[i];
+            if !head_blobs.contains_key(&cand.file) {
+                let text = match crate::git::read_blob(
+                    &toolbox.repo_root,
+                    head,
+                    &cand.file,
+                    4 * 1024 * 1024,
+                )
+                .await
+                {
+                    Ok(Some(bytes)) => String::from_utf8(bytes).ok(),
+                    _ => None,
+                };
+                head_blobs.insert(cand.file.clone(), text);
+            }
+            if let Some(Some(text)) = head_blobs.get(&cand.file) {
+                cand.suggestion =
+                    crate::findings::checked_suggestion(cand, &suggestion, diff, text);
+            }
+        }
     }
     if clean {
         None
@@ -371,6 +592,49 @@ pub fn recheck_prompt() -> &'static str {
 #[cfg(test)]
 mod tests {
     #[test]
+    fn oversized_excerpt_keeps_only_the_cited_hunks() {
+        let hunk = |start: u32| {
+            let lines: String = (start..start + 100)
+                .map(|n| format!("+line {n} {}\n", "x".repeat(50)))
+                .collect();
+            format!("@@ -{start},0 +{start},100 @@\n{lines}")
+        };
+        let hunks: String = (0..20).map(|i| hunk(i * 1000 + 1)).collect();
+        let diff = crate::diff::parse_unified(&format!(
+            "diff --git a/a.rs b/a.rs\n--- a/a.rs\n+++ b/a.rs\n{hunks}"
+        ));
+        let cand: crate::findings::Finding = serde_json::from_value(serde_json::json!({
+            "defect_key": "k", "severity": "high", "file": "a.rs", "start_line": 5050,
+            "title": "t", "claim": "c", "supporting_evidence": [
+                {"path": "a.rs", "start_line": 5051, "end_line": 5051, "note": ""},
+                {"path": "a.rs", "start_line": 9010, "end_line": 9010, "note": ""},
+                {"path": "other.rs", "start_line": 12010, "end_line": 12010, "note": ""}
+            ]
+        }))
+        .unwrap();
+        let full = std::sync::Arc::from(diff.file_excerpt("a.rs"));
+        let at_limit = super::bounded_excerpt(&diff, &cand, &full, full.len());
+        assert_eq!(at_limit, full);
+
+        let max = 40_000;
+        assert!(full.len() > max);
+        let bounded = super::bounded_excerpt(&diff, &cand, &full, max);
+        assert!(bounded.len() < max, "{}", bounded.len());
+        for (line, shown) in [(5050, 1), (9010, 1), (12010, 0), (1, 0)] {
+            assert_eq!(
+                bounded.matches(&format!(" line {line} ")).count(),
+                shown,
+                "{line}"
+            );
+        }
+
+        // one huge hunk is cut to a window around the cited line
+        let bounded = super::bounded_excerpt(&diff, &cand, &full, 3_000);
+        assert!(bounded.len() < 3_500, "{}", bounded.len());
+        assert!(bounded.contains(" line 5050 ") && bounded.contains(" line 9010 "));
+    }
+
+    #[test]
     fn verdict_check_refuses_a_verdict_without_its_status() {
         let err = super::verdict_terminal_check(&serde_json::json!({"verdict": "accepted"}))
             .expect_err("missing validation_status must be refused");
@@ -388,6 +652,42 @@ mod tests {
         }))
         .expect_err("a blank rationale must be refused");
         assert!(err.contains("rationale"), "{err}");
+
+        let json_list_payload = serde_json::json!({
+            "validation_status": "accepted",
+            "counterevidence_checked": "[\"a.rs:1\", \"b.rs:2\"]",
+            "rationale": "checked"
+        });
+        super::verdict_terminal_check(&json_list_payload)
+            .expect("JSON-encoded string array must be accepted");
+        let parsed: crate::findings::Verdict = serde_json::from_value(json_list_payload).unwrap();
+        assert_eq!(parsed.counterevidence_checked, vec!["a.rs:1", "b.rs:2"]);
+
+        let plain_string_payload = serde_json::json!({
+            "validation_status": "accepted",
+            "counterevidence_checked": "a.rs:1",
+            "rationale": "checked"
+        });
+        super::verdict_terminal_check(&plain_string_payload)
+            .expect("single string counterevidence_checked must be accepted");
+        let parsed: crate::findings::Verdict =
+            serde_json::from_value(plain_string_payload).unwrap();
+        assert_eq!(parsed.counterevidence_checked, vec!["a.rs:1"]);
+
+        for invalid in [
+            serde_json::json!({}),
+            serde_json::json!(true),
+            serde_json::json!(["a.rs:1", 42]),
+            serde_json::json!("[\"a.rs:1\", 42]"),
+        ] {
+            let err = super::verdict_terminal_check(&serde_json::json!({
+                "validation_status": "accepted",
+                "counterevidence_checked": invalid,
+                "rationale": "checked"
+            }))
+            .expect_err("malformed counterevidence_checked must be rejected");
+            assert!(err.contains("counterevidence_checked"), "{err}");
+        }
     }
 
     #[test]
@@ -477,5 +777,56 @@ mod tests {
         );
         assert_eq!(approved_fix(&verdict(ValidationStatus::Rejected)), None);
         assert_eq!(approved_fix(&verdict(ValidationStatus::Uncertain)), None);
+    }
+
+    #[tokio::test]
+    async fn cited_code_merges_ranges_and_respects_exclusions() {
+        use crate::{diff::DiffSet, findings::Finding, tools::ToolBox, vera::VeraClient};
+        use std::sync::Arc;
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let body: String = (1..=400).map(|n| format!("line-{n}\n")).collect();
+        std::fs::write(root.join("a.rs"), body).unwrap();
+        std::fs::write(root.join(".env"), "private-value").unwrap();
+        let mut vera = VeraClient::disabled(&root);
+        vera.exclude = vec![".env".into()];
+        let tb = ToolBox::new(root, Arc::new(DiffSet::default()), Arc::new(vera), 100_000);
+        let cand: Finding = serde_json::from_value(serde_json::json!({
+            "defect_key": "k", "severity": "low", "file": "a.rs", "start_line": 100,
+            "title": "t", "claim": "c", "trigger": "t", "impact": "i",
+            "supporting_evidence": [
+                {"path": "a.rs", "start_line": 130, "end_line": 135},
+                {"path": "a.rs", "start_line": 300},
+                {"path": ".env", "start_line": 1},
+                {"path": "gone.rs", "start_line": u32::MAX}
+            ]
+        }))
+        .unwrap();
+        let text = super::cited_code(&tb, &cand).await;
+        assert!(text.contains("a.rs:60-175"), "{text}");
+        assert!(text.contains("a.rs:260-340"), "{text}");
+        assert_eq!(text.matches("line-120\n").count(), 1, "{text}");
+        assert!(!text.contains("line-200\n") && !text.contains("private-value"));
+    }
+
+    #[tokio::test]
+    async fn cited_code_keeps_the_cited_line_when_context_is_truncated() {
+        use crate::{diff::DiffSet, findings::Finding, tools::ToolBox, vera::VeraClient};
+        use std::sync::Arc;
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let body: String = (1..=200)
+            .map(|n| format!("line-{n} {}\n", "x".repeat(200)))
+            .collect();
+        std::fs::write(root.join("a.rs"), body).unwrap();
+        let vera = Arc::new(VeraClient::disabled(&root));
+        let tb = ToolBox::new(root, Arc::new(DiffSet::default()), vera, 2_000);
+        let cand: Finding = serde_json::from_value(serde_json::json!({
+            "defect_key": "k", "severity": "low", "file": "a.rs", "start_line": 100,
+            "title": "t", "claim": "c", "trigger": "t", "impact": "i"
+        }))
+        .unwrap();
+        let text = super::cited_code(&tb, &cand).await;
+        assert!(text.contains("a.rs:100-140") && text.contains("100| line-100 "));
     }
 }

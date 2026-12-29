@@ -1,7 +1,7 @@
 <script lang="ts">
   import { onMount } from 'svelte';
   import { page } from '$app/state';
-  import { afterNavigate, goto, replaceState } from '$app/navigation';
+  import { afterNavigate, goto } from '$app/navigation';
   import { Dialog, DropdownMenu } from 'bits-ui';
   import {
     Search,
@@ -24,7 +24,9 @@
     Installation,
   } from '#lib/types';
   import { modes, triggers } from '#lib/config.svelte';
+  import { modelPresets, presetLabel } from '#lib/presets.svelte';
   import SelectField from '#lib/components/SelectField.svelte';
+  import ModelPresetField from '#lib/components/ModelPresetField.svelte';
   import ReviewModeField from '#lib/components/ReviewModeField.svelte';
   import Status from '#lib/components/Status.svelte';
   import Notice from '#lib/components/Notice.svelte';
@@ -40,10 +42,12 @@
   let selection = $state<string[]>([]);
   let bulkTrigger = $state('');
   let bulkMode = $state('');
+  let bulkPreset = $state('');
   let defaultTrigger = $state<Trigger>('mention');
   let defaultMode = $state<ReviewMode>('standard');
   let reviewMode = $state<ReviewMode | ''>('');
   let selectedMode = $state<ReviewMode>('standard');
+  let selectedPreset = $state('');
   const notice = createNotices();
   let loading = $state(true);
   let busy = $state('');
@@ -52,6 +56,8 @@
   let pulls = $state<PullRequest[]>([]);
   let pullsLoading = $state(false);
   let pullError = $state('');
+  // Review submission errors have no list retry: retrying would reload, not resubmit.
+  let reviewError = $state('');
   let installUrl = $state('');
   let accounts = $state<Installations>();
   let accountBusy = $state(false);
@@ -161,7 +167,10 @@
     sort = sortOptions.some((item) => item.value === params.get('sort')) ? params.get('sort')! : '';
     ready = true;
   }
-  afterNavigate(readQuery);
+  // Our own shallow URL updates also fire afterNavigate, but leave page.url unchanged.
+  afterNavigate(({ type, shallow }) => {
+    if (type !== 'goto' || !shallow) readQuery();
+  });
   $effect(() => {
     const values = { q: search, trigger: triggerFilter, active: activityFilter, sort };
     if (!ready) return;
@@ -170,7 +179,8 @@
       if (value) url.searchParams.set(key, value);
       else url.searchParams.delete(key);
     }
-    if (url.href !== window.location.href) replaceState(url, {});
+    if (url.href !== window.location.href)
+      void goto(url, { state: {}, shallow: true, replace: true });
   });
   $effect(() => {
     const visible = new Set(filtered.map((repo) => repo.full_name));
@@ -193,17 +203,37 @@
     { value: '', label: `Default (${modes.find((item) => item.value === defaultMode)?.label})` },
     ...modes,
   ]);
+  const presetOptions = $derived([
+    { value: '', label: `Default (${presetLabel(modelPresets.default)})` },
+    ...modelPresets.presets.map((name) => ({ value: name, label: presetLabel(name) })),
+  ]);
+  // A deleted preset stays selected, marked, so that it can be cleared.
+  const showPresets = $derived(
+    modelPresets.presets.length > 0 || repos.some((repo) => repo.preset_override),
+  );
+  const repoPresetOptions = (chosen: string | null) =>
+    chosen && !modelPresets.presets.includes(chosen)
+      ? [...presetOptions, { value: chosen, label: `${chosen} (deleted)`, disabled: true }]
+      : presetOptions;
+  type RepoField = 'trigger' | 'mode' | 'preset';
+  const fieldLabels = { trigger: 'Trigger', mode: 'Mode', preset: 'Model preset' };
+  let loadGeneration = 0;
+  let pullGeneration = 0;
+  let selectedRepo = $state<Repository>();
+  let queuedReviewId = $state('');
   async function load() {
+    const current = ++loadGeneration;
     try {
       const [items, defaults] = await Promise.all([api.repos(), api.serverSettings()]);
+      if (current !== loadGeneration) return;
       repos = items;
       defaultTrigger = defaults.default_trigger;
       defaultMode = defaults.default_mode;
       notice.state.error = '';
     } catch (cause) {
-      notice.failure(errorMessage(cause));
+      if (current === loadGeneration) notice.failure(errorMessage(cause));
     } finally {
-      loading = false;
+      if (current === loadGeneration) loading = false;
     }
   }
   onMount(() => {
@@ -213,16 +243,16 @@
     );
   });
   $effect(() => {
-    $live.repos;
+    live.repos;
     if (ready) {
       void load();
     }
   });
-  async function update(repo: Repository, field: 'trigger' | 'mode', value: string) {
+  async function update(repo: Repository, field: RepoField, value: string) {
     busy = repo.full_name;
     try {
       await api.repoSettings(repo.full_name, { [field]: value || null });
-      notice.success(`${repo.full_name}: ${field} saved.`);
+      notice.success(`${repo.full_name}: ${fieldLabels[field].toLowerCase()} saved.`);
       await load();
     } catch (cause) {
       notice.failure(errorMessage(cause));
@@ -242,19 +272,26 @@
       busy = '';
     }
   }
-  async function bulkSettings(field: 'trigger' | 'mode', value: string) {
+  async function bulkSettings(field: RepoField, value: string) {
     if (!value) return;
     busy = 'bulk';
     try {
       const result = await api.bulkRepoSettings([...selection], {
         [field]: value === 'default' ? null : value,
       });
+      const defaults = {
+        trigger: defaultTrigger,
+        mode: defaultMode,
+        preset: presetLabel(modelPresets.default),
+      };
       const label =
         value === 'default'
-          ? `Default (${field === 'trigger' ? defaultTrigger : defaultMode})`
-          : value[0].toUpperCase() + value.slice(1);
+          ? `Default (${defaults[field]})`
+          : field === 'preset'
+            ? presetLabel(value)
+            : value[0].toUpperCase() + value.slice(1);
       notice.success(
-        `${field === 'trigger' ? 'Trigger' : 'Mode'} set to ${label} for ${result.updated} ${result.updated === 1 ? 'repository' : 'repositories'}.`,
+        `${fieldLabels[field]} set to ${label} for ${result.updated} ${result.updated === 1 ? 'repository' : 'repositories'}.`,
       );
       await load();
     } catch (cause) {
@@ -263,6 +300,7 @@
       busy = '';
       bulkTrigger = '';
       bulkMode = '';
+      bulkPreset = '';
     }
   }
   async function bulkIndex() {
@@ -292,29 +330,45 @@
     }
   }
   async function choosePull(repo: Repository) {
+    const current = ++pullGeneration;
+    selectedRepo = repo;
     selected = repo.full_name;
     selectedMode = repo.mode;
+    selectedPreset = '';
     reviewMode = '';
     pulls = [];
     pullError = '';
+    reviewError = '';
     dialog = true;
     pullsLoading = true;
     try {
-      pulls = await api.pulls(repo.full_name);
+      const result = await api.pulls(repo.full_name);
+      if (current !== pullGeneration || !dialog || selected !== repo.full_name) return;
+      pulls = result;
     } catch (cause) {
-      pullError = errorMessage(cause);
+      if (current === pullGeneration && selected === repo.full_name) {
+        pullError = errorMessage(cause);
+      }
     } finally {
-      pullsLoading = false;
+      if (current === pullGeneration) pullsLoading = false;
     }
   }
   async function review(number: number) {
-    busy = selected;
+    const targetRepo = selected;
+    busy = targetRepo;
+    reviewError = '';
     try {
-      await api.review(selected, number, reviewMode || null);
-      notice.success(`Review queued for ${selected} #${number}.`);
+      const result = await api.review(
+        targetRepo,
+        number,
+        reviewMode || null,
+        selectedPreset || null,
+      );
+      queuedReviewId = result.id;
+      notice.success(`Review queued for ${targetRepo} #${number}.`);
       dialog = false;
     } catch (cause) {
-      pullError = errorMessage(cause);
+      reviewError = errorMessage(cause);
     } finally {
       busy = '';
     }
@@ -327,16 +381,16 @@
     <h1>Repositories</h1>
     <p>Choose what gets reviewed and keep repository indexes up to date.</p>
   </div>
-  {#if installUrl}<a href={installUrl} class="button" target="_blank" rel="noreferrer"
-      >Add repositories or organization <ArrowUpRight size={14} /></a
-    >{/if}
+  {#if installUrl}<a href={installUrl} class="button" target="_blank" rel="noreferrer">
+      Add repositories or organization <ArrowUpRight size={14} />
+    </a>{/if}
 </div>
 <section class="connected-accounts" aria-label="Connected accounts">
   <div class="section-heading">
     <h2>Connected accounts</h2>
-    <button class="button small" disabled={accountBusy} onclick={() => void loadAccounts(true)}
-      ><RefreshCw size={13} />{accountBusy ? 'Refreshing…' : 'Refresh'}</button
-    >
+    <button class="button small" disabled={accountBusy} onclick={() => void loadAccounts(true)}>
+      <RefreshCw size={13} />{accountBusy ? 'Refreshing…' : 'Refresh'}
+    </button>
   </div>
   <p class="helper">
     GitHub organization permissions decide who can install the app. Revera administrators separately
@@ -348,9 +402,9 @@
       <div class="account-row" data-account={account.account.login}>
         <div>
           <strong>{account.account.login}</strong>
-          <span class="badge"
-            >{account.error ? 'Access unavailable' : accountStatus[account.status]}</span
-          >
+          <span class="badge">
+            {account.error ? 'Access unavailable' : accountStatus[account.status]}
+          </span>
           <div class="row-meta">
             {account.account.type ||
               'GitHub account'}{#if account.repo_count !== undefined}{' · '}{account.repo_count} repositories{/if}{#if account.repository_selection}{' · '}{account.repository_selection ===
@@ -366,20 +420,25 @@
               href={account.html_url}
               target="_blank"
               rel="noreferrer"
-              >{account.id ? 'Manage on GitHub' : 'Install on GitHub'}<ArrowUpRight size={13} /></a
-            >{/if}
+            >
+              {account.id ? 'Manage on GitHub' : 'Install on GitHub'}<ArrowUpRight size={13} />
+            </a>{/if}
           {#if account.allowed}<button
               class="button small"
               disabled={accountBusy}
               onclick={() => void changeOwner(account, false)}
-              aria-label={`Revoke ${account.account.login}`}>Revoke</button
+              aria-label={`Revoke ${account.account.login}`}
             >
+              Revoke
+            </button>
           {:else}<button
               class="button small"
               disabled={accountBusy}
               onclick={() => void changeOwner(account, true)}
-              aria-label={`Approve ${account.account.login}`}>Approve</button
-            >{/if}
+              aria-label={`Approve ${account.account.login}`}
+            >
+              Approve
+            </button>{/if}
         </div>
       </div>
     {:else}<p class="helper">
@@ -389,17 +448,19 @@
       <summary>Connecting another organization or enabling write permissions</summary>
       <p class="helper">
         Private GitHub Apps can only be installed on their owning account. For an existing
-        registration, open <a href={accounts.advanced_url} target="_blank" rel="noreferrer"
-          >GitHub app settings → Advanced → Make public</a
-        > if available. Changing a setup manifest cannot change an existing registration. This does not
-        make your dashboard public.
+        registration, open <a href={accounts.advanced_url} target="_blank" rel="noreferrer">
+          GitHub app settings → Advanced → Make public
+        </a> if available. Changing a setup manifest cannot change an existing registration. This does
+        not make your dashboard public.
       </p>
       <p class="helper">
         For approved fix delivery, change Contents to Read and write in <a
           href={accounts.settings_url}
           target="_blank"
-          rel="noreferrer">Permissions &amp; events</a
-        >, then have each installation owner accept the new permissions. Add this dashboard’s
+          rel="noreferrer"
+        >
+          Permissions &amp; events
+        </a>, then have each installation owner accept the new permissions. Add this dashboard’s
         <code>/repositories</code> URL as the app’s Setup URL for the return flow. Review-only and patch-only
         setups can keep Contents read.
       </p>
@@ -419,8 +480,9 @@
     {#each segments as segment}<button
         aria-pressed={triggerFilter === segment.value}
         onclick={() => (triggerFilter = segment.value)}
-        >{segment.label} <span>{segment.count}</span></button
-      >{/each}
+      >
+        {segment.label} <span>{segment.count}</span>
+      </button>{/each}
   </div>
   <SelectField
     id="repo-activity"
@@ -434,13 +496,18 @@
 {#if notice.state.error}<Notice
     message={notice.state.error}
     retry={load}
-  />{/if}{#if notice.state.message}<Notice message={notice.state.message} kind="success" />{/if}
+  />{/if}{#if notice.state.message}<Notice
+    message={notice.state.message}
+    kind="success"
+  />{/if}{#if queuedReviewId}<p role="status" class="helper" style="margin-bottom: 12px">
+    <a class="text-link" href={`/reviews/${queuedReviewId}`}>Open queued review</a>
+  </p>{/if}
 {#if filtered.length}<div class="table-scroll">
-    <table class="repos-table" style="min-width: 940px">
-      <thead
-        ><tr
-          ><th class="selection-cell"
-            ><input
+    <table class="repos-table" style="min-width: 1080px">
+      <thead>
+        <tr>
+          <th class="selection-cell">
+            <input
               type="checkbox"
               aria-label="Select all visible repositories"
               checked={selection.length === filtered.length}
@@ -449,45 +516,52 @@
                 (selection = event.currentTarget.checked
                   ? filtered.map((repo) => repo.full_name)
                   : [])}
-            /></th
-          ><th>Repository</th><th>Trigger</th><th>Mode</th><th>Last review</th><th>Last push</th><th
-            >Search index</th
-          ><th><span class="sr-only">Actions</span></th></tr
-        ></thead
-      ><tbody
-        >{#each filtered as repo (repo.full_name)}<tr
-            class:selected-row={selection.includes(repo.full_name)}
-            ><td class="selection-cell"
-              ><input
+            />
+          </th><th>Repository</th><th>Trigger</th><th>Mode</th>{#if showPresets}<th>
+              Model preset
+            </th>{/if}<th>Last review</th><th> Last push </th><th>Search index</th><th>
+            <span class="sr-only">Actions</span>
+          </th>
+        </tr>
+      </thead><tbody>
+        {#each filtered as repo (repo.full_name)}<tr
+            class={{ 'selected-row': selection.includes(repo.full_name) }}
+          >
+            <td class="selection-cell">
+              <input
                 type="checkbox"
                 aria-label={`Select ${repo.full_name}`}
                 checked={selection.includes(repo.full_name)}
                 onchange={(event) => selectRow(repo.full_name, event.currentTarget.checked)}
-              /></td
-            ><td
-              ><a href={repo.html_url} class="row-title" target="_blank" rel="noreferrer"
-                >{repo.full_name}</a
-              >
+              />
+            </td><td>
+              <a href={repo.html_url} class="row-title" target="_blank" rel="noreferrer">
+                {repo.full_name}
+              </a>
               <div class="row-meta">
-                {#if repo.private}<LockKeyhole size={10} />Private{:else}Public{/if}<span>·</span
-                >{repo.default_branch}{#if repo.open_prs && repo.open_prs > 0}<span>·</span
-                  >{repo.open_prs} open PRs{/if}
+                {#if repo.private}<LockKeyhole size={10} />Private{:else}Public{/if}<span>
+                  ·
+                </span>{repo.default_branch}{#if repo.open_prs && repo.open_prs > 0}<span>
+                    ·
+                  </span>{repo.open_prs} open PRs{/if}
                 {#if repo.has_override}<span
                     class="badge"
-                    title="Uses revera.yaml from the repository base branch">revera.yaml</span
-                  >{/if}
-              </div></td
-            ><td
-              ><SelectField
+                    title="Uses revera.yaml from the repository base branch"
+                  >
+                    revera.yaml
+                  </span>{/if}
+              </div>
+            </td><td>
+              <SelectField
                 id={`trigger-${repo.full_name}`}
                 label={`Trigger for ${repo.full_name}`}
                 value={repo.trigger_override || ''}
                 options={triggerOptions}
                 disabled={!!busy}
                 onchange={(value) => void update(repo, 'trigger', value)}
-              /></td
-            ><td
-              ><SelectField
+              />
+            </td><td>
+              <SelectField
                 id={`mode-${repo.full_name}`}
                 label={`Mode for ${repo.full_name}`}
                 value={repo.mode_override || ''}
@@ -495,78 +569,105 @@
                 disabled={!!busy}
                 onchange={(value) => void update(repo, 'mode', value)}
               />{#if repo.guidance !== null || repo.has_notes}<div class="row-meta guidance-marker">
-                  {#if repo.guidance !== null}<span class="badge">Guidance: {repo.guidance}</span
-                    >{/if}
+                  {#if repo.guidance !== null}<span class="badge">
+                      Guidance: {repo.guidance}
+                    </span>{/if}
                   {#if repo.has_notes}<span class="badge">Notes</span>{/if}
-                </div>{/if}</td
-            ><td
-              >{#if repo.last_review}<a href={`/reviews/${repo.last_review.id}`}
-                  ><Status status={repo.last_review.status} />
+                </div>{/if}
+            </td>{#if showPresets}<td>
+                {#if repo.has_override && !repo.preset_override}<span
+                    class="muted"
+                    title="Reviews use the models in this repository's revera.yaml"
+                  >
+                    From revera.yaml
+                  </span>{:else}<SelectField
+                    id={`preset-${repo.full_name}`}
+                    label={`Model preset for ${repo.full_name}`}
+                    value={repo.preset_override || ''}
+                    options={repoPresetOptions(repo.preset_override)}
+                    disabled={!!busy}
+                    onchange={(value) => void update(repo, 'preset', value)}
+                  />{/if}
+              </td>{/if}<td>
+              {#if repo.last_review}<a href={`/reviews/${repo.last_review.id}`}>
+                  <Status status={repo.last_review.status} />
                   <div class="row-meta">
                     #{repo.last_review.pr} · {relative(
                       repo.last_review.queued_at,
                     )}{#if repo.review_count > 1}{` · ${repo.review_count} reviews`}{/if}
-                  </div></a
-                >
-              {:else}<span class="muted">—</span>{/if}</td
-            >
-            <td class="muted nowrap"
-              >{#if repo.pushed_at}<time
+                  </div>
+                </a>
+              {:else}<span class="muted">—</span>{/if}
+            </td>
+            <td class="muted nowrap">
+              {#if repo.pushed_at}<time
                   datetime={repo.pushed_at}
-                  title={new Date(repo.pushed_at).toLocaleString()}>{relative(repo.pushed_at)}</time
-                >{:else}—{/if}</td
-            >
-            <td
-              ><Status
+                  title={new Date(repo.pushed_at).toLocaleString()}
+                >
+                  {relative(repo.pushed_at)}
+                </time>{:else}—{/if}
+            </td>
+            <td>
+              <Status
                 status={repo.index.state}
                 label={repo.index.state === 'none' ? 'Not indexed' : repo.index.state}
               />{#if repo.index.updated_at}<div class="row-meta">
                   <time
                     datetime={repo.index.updated_at}
                     title={new Date(repo.index.updated_at).toLocaleString()}
-                    >{relative(repo.index.updated_at)}</time
                   >
+                    {relative(repo.index.updated_at)}
+                  </time>
                 </div>{/if}{#if repo.index.retry_at}<div
                   class="row-meta"
                   title={new Date(repo.index.retry_at).toLocaleString()}
                 >
                   Retry in {retryIn(repo.index.retry_at)}
-                </div>{/if}</td
-            ><td
-              ><DropdownMenu.Root
-                ><DropdownMenu.Trigger
+                </div>{/if}
+            </td><td>
+              <DropdownMenu.Root>
+                <DropdownMenu.Trigger
                   class="button ghost icon small"
                   aria-label={`Actions for ${repo.full_name}`}
-                  ><MoreHorizontal size={17} /></DropdownMenu.Trigger
-                ><DropdownMenu.Portal
-                  ><DropdownMenu.Content class="menu" sideOffset={4} align="end"
-                    ><DropdownMenu.Item
+                >
+                  <MoreHorizontal size={17} />
+                </DropdownMenu.Trigger><DropdownMenu.Portal>
+                  <DropdownMenu.Content class="menu" sideOffset={4} align="end">
+                    <DropdownMenu.Item
                       class="menu-item"
                       disabled={!!busy || repo.index.state === 'building' || repo.trigger === 'off'}
                       onSelect={() => void index(repo.full_name)}
-                      ><RefreshCw size={14} />Index now</DropdownMenu.Item
-                    ><DropdownMenu.Item
+                    >
+                      <RefreshCw size={14} />Index now
+                    </DropdownMenu.Item><DropdownMenu.Item
                       class="menu-item"
                       disabled={!!busy || repo.trigger === 'off'}
                       onSelect={() => void choosePull(repo)}
-                      ><GitPullRequest size={14} />Review a pull request</DropdownMenu.Item
-                    ><DropdownMenu.Item
+                    >
+                      <GitPullRequest size={14} />Review a pull request
+                    </DropdownMenu.Item><DropdownMenu.Item
                       class="menu-item"
                       onSelect={() =>
                         void goto(`/reviews?repo=${encodeURIComponent(repo.full_name)}`)}
-                      ><ArrowUpRight size={14} />View reviews</DropdownMenu.Item
-                    ><DropdownMenu.Item
+                    >
+                      <ArrowUpRight size={14} />View reviews
+                    </DropdownMenu.Item><DropdownMenu.Item
                       class="menu-item"
-                      onSelect={() => (fixRepo = repo.full_name)}>Fix settings</DropdownMenu.Item
-                    ><DropdownMenu.Item class="menu-item" onSelect={() => (guidanceRepo = repo)}
-                      >Review guidance…</DropdownMenu.Item
-                    ></DropdownMenu.Content
-                  ></DropdownMenu.Portal
-                ></DropdownMenu.Root
-              ></td
-            ></tr
-          >{/each}</tbody
-      >
+                      onSelect={() => (fixRepo = repo.full_name)}
+                    >
+                      Fix settings
+                    </DropdownMenu.Item><DropdownMenu.Item
+                      class="menu-item"
+                      onSelect={() => (guidanceRepo = repo)}
+                    >
+                      Review guidance…
+                    </DropdownMenu.Item>
+                  </DropdownMenu.Content>
+                </DropdownMenu.Portal>
+              </DropdownMenu.Root>
+            </td>
+          </tr>{/each}
+      </tbody>
     </table>
   </div>
   {#if repos.some((repo) => repo.has_override)}<p class="helper" style="margin-top: 16px">
@@ -584,8 +685,17 @@
           search = '';
           triggerFilter = '';
           activityFilter = '';
-        }}>Clear filters</button
-      >{:else if installUrl}<a class="button" href={installUrl}>Install on repositories</a>{/if}
+        }}
+      >
+        Clear filters
+      </button>{:else if installUrl}<a
+        class="button"
+        href={installUrl}
+        target="_blank"
+        rel="noreferrer"
+      >
+        Install on repositories
+      </a>{/if}
   </div>{/if}
 
 {#if selection.length}<div class="save-bar bulk-bar" aria-label="Bulk repository actions">
@@ -613,41 +723,61 @@
         disabled={!!busy}
         onchange={(value) => void bulkSettings('mode', value)}
       />
+      {#if showPresets}<SelectField
+          id="bulk-preset"
+          label="Set model preset for selected repositories"
+          bind:value={bulkPreset}
+          options={[
+            { value: '', label: 'Set model preset…', disabled: true },
+            ...presetOptions.map((item) => ({ ...item, value: item.value || 'default' })),
+          ]}
+          disabled={!!busy}
+          onchange={(value) => void bulkSettings('preset', value)}
+        />{/if}
       <button class="button small" disabled={!!busy} onclick={bulkIndex}>Index now</button>
       <button class="button small" disabled={!!busy} onclick={() => (selection = [])}>Clear</button>
     </div>
   </div>{/if}
 
-<Dialog.Root bind:open={dialog}
-  ><Dialog.Portal
-    ><Dialog.Overlay class="dialog-overlay" /><Dialog.Content class="dialog"
-      ><Dialog.Title class="dialog-title"><h2>Review a pull request</h2></Dialog.Title
-      ><Dialog.Description class="dialog-description"
-        >Choose an open pull request in {selected}.</Dialog.Description
-      ><ReviewModeField
+<Dialog.Root bind:open={dialog}>
+  <Dialog.Portal>
+    <Dialog.Overlay class="dialog-overlay" /><Dialog.Content class="dialog">
+      <Dialog.Title class="dialog-title">
+        <h2>Review a pull request</h2>
+      </Dialog.Title><Dialog.Description class="dialog-description">
+        Choose an open pull request in {selected}.
+      </Dialog.Description><ReviewModeField
         id="manual-review-mode"
         bind:value={reviewMode}
         defaultMode={selectedMode}
       />
-      {#if pullError}<Notice message={pullError} />{/if}{#if pullsLoading}<p class="loading">
+      <ModelPresetField id="manual-review-preset" repo={selected} bind:value={selectedPreset} />
+      {#if pullError}<Notice
+          message={pullError}
+          retry={selectedRepo ? () => void choosePull(selectedRepo!) : undefined}
+        />{/if}{#if reviewError}<Notice message={reviewError} />{/if}{#if pullsLoading}<p
+          class="loading"
+        >
           Loading pull requests…
-        </p>{:else}{#each pulls as pull}<button
+        </p>{:else}{#each pulls as pull (pull.number)}<button
             class="pull-option"
             disabled={busy === selected}
             onclick={() => void review(pull.number)}
-            ><span class="row-title">#{pull.number} {pull.title}</span><span class="row-meta"
-              >{pull.author}{#if pull.draft}<span class="badge">Draft</span>{/if}<span>·</span
-              >{relative(pull.updated_at)}</span
-            ><span class="row-meta"
-              >{#if pull.last_job}<Status status={pull.last_job.status} /> · {relative(
+          >
+            <span class="row-title">#{pull.number} {pull.title}</span><span class="row-meta">
+              {pull.author}{#if pull.draft}<span class="badge">Draft</span>{/if}<span>
+                ·
+              </span>{relative(pull.updated_at)}
+            </span><span class="row-meta">
+              {#if pull.last_job}<Status status={pull.last_job.status} /> · {relative(
                   pull.last_job.queued_at,
-                )}{:else}Not reviewed{/if}</span
-            ></button
-          >{:else}<p class="muted">There are no open pull requests.</p>{/each}{/if}
-      <div class="actions"><Dialog.Close class="button">Cancel</Dialog.Close></div></Dialog.Content
-    ></Dialog.Portal
-  ></Dialog.Root
->
+                )}{:else}Not reviewed{/if}
+            </span>
+          </button>{:else}<p class="muted">There are no open pull requests.</p>{/each}{/if}
+      <div class="actions"><Dialog.Close class="button">Cancel</Dialog.Close></div>
+    </Dialog.Content>
+  </Dialog.Portal>
+</Dialog.Root>
 
 {#if fixRepo}{#key fixRepo}<RepoFixSettings
       repo={fixRepo}

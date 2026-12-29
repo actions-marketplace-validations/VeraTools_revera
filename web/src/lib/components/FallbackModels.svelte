@@ -2,6 +2,7 @@
   import { ArrowUp, ArrowDown, X } from '@lucide/svelte';
   import { api, errorMessage } from '#lib/api';
   import type { ConfigDocument } from '#lib/config.svelte';
+  import { primary } from '#lib/presets.svelte';
   import type { Role, Secret, TestResult } from '#lib/types';
   import ModelFields from './ModelFields.svelte';
   import Notice from './Notice.svelte';
@@ -34,7 +35,11 @@
     if (testedYaml !== config.yaml) results = {};
     testedYaml = config.yaml;
     try {
-      results[index] = await api.test(role, index);
+      results[index] = await api.test(
+        role,
+        index,
+        config.presets().length ? config.preset || primary : undefined,
+      );
     } catch (cause) {
       error = errorMessage(cause);
     } finally {
@@ -56,20 +61,26 @@
             class="button ghost icon small"
             aria-label={`Move fallback ${index + 1} up`}
             disabled={index === 0 || testing !== undefined}
-            onclick={() => config.changeFallback(role, index, -1)}><ArrowUp size={14} /></button
+            onclick={() => config.changeFallback(role, index, -1)}
           >
+            <ArrowUp size={14} />
+          </button>
           <button
             class="button ghost icon small"
             aria-label={`Move fallback ${index + 1} down`}
             disabled={index === routes.length - 1 || testing !== undefined}
-            onclick={() => config.changeFallback(role, index, 1)}><ArrowDown size={14} /></button
+            onclick={() => config.changeFallback(role, index, 1)}
           >
+            <ArrowDown size={14} />
+          </button>
           <button
             class="button ghost icon small"
             aria-label={`Remove fallback ${index + 1}`}
             disabled={testing !== undefined}
-            onclick={() => config.changeFallback(role, index)}><X size={14} /></button
+            onclick={() => config.changeFallback(role, index)}
           >
+            <X size={14} />
+          </button>
         </div>
       </div>
       <ModelFields
@@ -87,8 +98,9 @@
           disabled={disabled || testing !== undefined}
           aria-label={`Test ${role} fallback ${index + 1}`}
           onclick={() => void test(index)}
-          >{testing === index ? 'Testing…' : 'Test connection'}</button
         >
+          {testing === index ? 'Testing…' : 'Test connection'}
+        </button>
         {#if testedYaml === config.yaml && results[index]}
           <Status
             status={results[index].ok ? 'complete' : 'failed'}
@@ -103,8 +115,10 @@
   <button
     class="button small"
     disabled={testing !== undefined}
-    onclick={() => config.addFallback(role)}>Add fallback</button
+    onclick={() => config.addFallback(role)}
   >
+    Add fallback
+  </button>
 </details>
 
 <style>

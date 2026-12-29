@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { onMount } from 'svelte';
+  import { onMount, untrack } from 'svelte';
   import { CheckCircle2, CircleAlert, GitPullRequest, ArrowRight } from '@lucide/svelte';
   import { api, errorMessage } from '#lib/api';
   import { live } from '#lib/events';
@@ -15,7 +15,9 @@
   let ready = $state(false);
   let error = $state('');
   let mounted = false;
-  let lastEvent: unknown;
+  let generation = 0;
+  let lastEvent: unknown = live.job;
+  let lastResync = live.resync;
   const windowStats = $derived(period === '7d' ? overview?.last_7d : overview?.last_24h);
   const partialHistory = $derived(
     !!overview?.history_since &&
@@ -58,15 +60,21 @@
           ...overview.health.models
             .filter((model) => model.ok !== true)
             .map((model) => model.error || `${model.role} connection needs a test`),
+          ...(overview.health.vera.enabled && !overview.health.vera.version
+            ? ['Vera is unavailable']
+            : []),
         ]
       : [],
   );
   async function load() {
+    const current = ++generation;
     try {
-      overview = await api.overview();
+      const next = await api.overview();
+      if (current !== generation) return;
+      overview = next;
       error = '';
     } catch (cause) {
-      error = errorMessage(cause);
+      if (current === generation) error = errorMessage(cause);
     }
   }
   onMount(() => {
@@ -91,10 +99,12 @@
       }
   });
   $effect(() => {
-    const event = $live.job;
-    if (mounted && event && event !== lastEvent) {
+    const event = live.job;
+    const resync = live.resync;
+    if (mounted && ((event && event !== lastEvent) || resync !== lastResync)) {
       lastEvent = event;
-      void load();
+      lastResync = resync;
+      untrack(() => void load());
     }
   });
 </script>
@@ -103,7 +113,7 @@
 <div class="page-header"><h1>Overview</h1></div>
 {#if error}<Notice message={error} retry={load} />{/if}
 {#if overview}
-  <div class="health-line" class:needs-attention={attention.length > 0}>
+  <div class={['health-line', { 'needs-attention': attention.length > 0 }]}>
     {#if attention.length}<CircleAlert size={18} />
       <div>
         <strong>{attention[0]}</strong>
@@ -125,8 +135,8 @@
           />
         </span>{/each}
       {#if overview.health.vera.enabled}<Status
-          status="complete"
-          label={`Vera${overview.health.vera.version ? ` ${overview.health.vera.version}` : ''}`}
+          status={overview.health.vera.version ? 'complete' : 'failed'}
+          label={`Vera${overview.health.vera.version ? ` ${overview.health.vera.version}` : ' unavailable'}`}
         />{/if}
     </div>
   </div>
@@ -138,9 +148,9 @@
         <li>Subscribe to Issue comment and save.</li>
         <li>Accept the new permissions on the installation.</li>
       </ol>
-      <a class="text-link" href={overview.app.settings_url} target="_blank" rel="noreferrer"
-        >Open GitHub App settings <ArrowRight size={13} /></a
-      >
+      <a class="text-link" href={overview.app.settings_url} target="_blank" rel="noreferrer">
+        Open GitHub App settings <ArrowRight size={13} />
+      </a>
     </section>
   {/if}
   <section class="metrics" aria-labelledby="metrics-title">
@@ -166,13 +176,13 @@
   <section class="section" aria-labelledby="queue-title">
     <div class="section-heading">
       <h2 id="queue-title">
-        In progress <span class="muted" style="font-size: 12px; font-weight: 400; margin-left: 8px"
-          >{overview.queue.running.length} running · {overview.queue.queued.length} queued</span
-        >
+        In progress <span class="muted" style="font-size: 12px; font-weight: 400; margin-left: 8px">
+          {overview.queue.running.length} running · {overview.queue.queued.length} queued
+        </span>
       </h2>
-      <span class="live-label" class:offline={!$live.connected}
-        >{$live.connected ? 'Live updates' : 'Reconnecting'}</span
-      >
+      <span class={['live-label', { offline: !live.connected }]}>
+        {live.connected ? 'Live updates' : 'Reconnecting'}
+      </span>
     </div>
     {#if overview.queue.running.length + overview.queue.queued.length}
       <div class="queue-list">
@@ -182,8 +192,9 @@
               <a class="row-title" href={`/reviews/${job.id}`}>{job.title || 'Repository index'}</a>
               <div class="row-meta">
                 {job.repo}<span>·</span>{job.pr ? `#${job.pr}` : 'Index'}
-                {#if job.kind === 'review'}<span>·</span><span class="capitalize">{job.mode}</span
-                  >{/if}<span>·</span>{triggerLabel(job.trigger)}
+                {#if job.kind === 'review'}<span>·</span><span class="capitalize">
+                    {job.mode}
+                  </span>{/if}<span>·</span>{triggerLabel(job.trigger)}
                 <span>·</span>{job.status === 'running' && job.started_at
                   ? `started ${relative(job.started_at).toLowerCase()}`
                   : `queued ${relative(job.queued_at).toLowerCase()}`}
@@ -192,8 +203,10 @@
             <Status status={job.status} /><a
               href={`/reviews/${job.id}`}
               class="button ghost small"
-              aria-label={`View ${job.title || 'index'}`}><ArrowRight size={16} /></a
+              aria-label={`View ${job.title || 'index'}`}
             >
+              <ArrowRight size={16} />
+            </a>
           </div>{/each}
       </div>
     {:else}<div class="empty-state">
@@ -206,9 +219,9 @@
       <a class="button ghost small" href="/reviews">View all <ArrowRight size={14} /></a>
     </div>
     {#if overview.recent.length}<JobsTable jobs={overview.recent} />{:else}<div class="empty-state">
-        Your first review will appear here.<br /><a class="button" href="/repositories"
-          >Choose a repository</a
-        >
+        Your first review will appear here.<br /><a class="button" href="/repositories">
+          Choose a repository
+        </a>
       </div>{/if}
   </section>
 {:else if !error}<div class="loading" role="status">Loading overview…</div>{/if}

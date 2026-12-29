@@ -14,9 +14,8 @@ const emptyYaml = process.argv.includes('--empty-yaml');
 const output = process.env.REVERA_WEB_OUTPUT || join(homedir(), '.local/tmp/revera-server/shots');
 await mkdir(output, { recursive: true });
 const browser = await chromium.launch({
-  executablePath:
-    process.env.CHROMIUM_PATH ||
-    join(homedir(), '.cache/ms-playwright/chromium-1247/chrome-linux64/chrome'),
+  // Unset uses the Chromium revision bundled with the installed Playwright.
+  executablePath: process.env.CHROMIUM_PATH || undefined,
   headless: true,
 });
 const errors = [];
@@ -280,6 +279,7 @@ async function checkWizardReranker() {
     await page.locator('summary').filter({ hasText: 'Repository search' }).click();
     const retrieval = page.getByLabel('Enable Vera retrieval', { exact: true });
     if ((await retrieval.getAttribute('aria-checked')) === 'false') await retrieval.click();
+    if (emptyYaml) assert.match(await page.locator('#setup-backend').innerText(), /Blink Code/);
     await choose(page, 'Embedding backend', 'API endpoint');
     const reranker = page.getByLabel('Enable reranker', { exact: true });
     assert.equal(await reranker.getAttribute('aria-checked'), 'true', 'Reranker defaults on');
@@ -296,8 +296,10 @@ async function checkWizardReranker() {
     await page.getByRole('dialog').getByRole('button', { name: 'Set key', exact: true }).click();
     await page.getByRole('dialog').waitFor({ state: 'hidden' });
     await edit(page, 'model-reranker-name', 'reranker-model');
-    await choose(page, 'Embedding backend', 'Local (on-device)');
+    await choose(page, 'Embedding backend', 'Potion Code (on-device)');
     assert.equal(await page.locator('.reranker-fields').count(), 0);
+    await choose(page, 'Embedding backend', 'Blink Code (on-device, int8)');
+    assert.equal(await page.locator('#model-embedding-endpoint').count(), 0);
     await choose(page, 'Embedding backend', 'API endpoint');
     await retrieval.click();
     await retrieval.click();
@@ -374,7 +376,7 @@ ${custom ? `  reranker: ${JSON.stringify(reranker)}\n` : ''}`;
       assert.ok(doc.toString().includes('# Keep this setup comment'));
     } else {
       await toggle.click();
-      await choose(page, 'Embedding backend', 'Local (on-device)');
+      await choose(page, 'Embedding backend', 'Potion Code (on-device)');
       await choose(page, 'Embedding backend', 'API endpoint');
       await page.getByLabel('Enable Vera retrieval', { exact: true }).click();
       await page.getByLabel('Enable Vera retrieval', { exact: true }).click();
@@ -451,6 +453,209 @@ async function checkReviewSettings() {
     true,
     'Repository controls and the scrollable table stay within the mobile page',
   );
+  await context.close();
+}
+
+async function checkSeparateValidatorSwitch() {
+  const { context, page } = await open('/settings?tab=advanced');
+  const editor = page.getByLabel('Review configuration YAML');
+  await editor.waitFor();
+  const route = (model) => `
+    protocol: openai-chat
+    base_url: https://api.example.com/v1
+    api_key_env: REVERA_MODEL_API_KEY
+    model: ${model}`;
+  await editor.fill(`models:
+  investigator:${route('primary-model')}
+  # Keep the validator comment
+  validator:${route('kept-validator')}
+`);
+  await page.getByRole('tab', { name: 'Models', exact: true }).click();
+  const toggle = page
+    .locator('section[aria-label="validator"]')
+    .getByLabel('Use a different validator model', { exact: true });
+  await toggle.click();
+  assert.equal(await page.locator('#model-validator-name').count(), 0);
+  await toggle.click();
+  assert.equal(await page.locator('#model-validator-name').inputValue(), 'kept-validator');
+  await page.getByRole('tab', { name: 'Advanced', exact: true }).click();
+  assert.match(await editor.inputValue(), /# Keep the validator comment\n\s+validator:/);
+  await context.close();
+}
+
+async function checkModelPresets() {
+  const { context, page } = await open('/settings?tab=advanced');
+  const editor = page.getByLabel('Review configuration YAML');
+  await editor.waitFor();
+  await editor.fill(`models:
+  investigator:
+    protocol: openai-chat
+    base_url: https://api.example.com/v1
+    api_key_env: REVERA_MODEL_API_KEY
+    model: everyday-model # Keep this comment
+`);
+  const yaml = async () => {
+    await page.getByRole('tab', { name: 'Advanced', exact: true }).click();
+    const doc = parseDocument(await editor.inputValue());
+    await page.getByRole('tab', { name: 'Models', exact: true }).click();
+    return doc;
+  };
+  await page.getByRole('tab', { name: 'Models', exact: true }).click();
+  await page.getByRole('button', { name: 'Add preset', exact: true }).click();
+  const name = page.getByLabel('Preset name', { exact: true });
+  const create = page.getByRole('button', { name: 'Create preset', exact: true });
+  for (const invalid of ['deep', 'Strong']) {
+    await name.fill(invalid);
+    assert.equal(await create.isEnabled(), false, invalid);
+  }
+  await name.fill('strong');
+  await create.click();
+  const model = page.locator('#model-investigator-name');
+  assert.equal(await model.inputValue(), 'everyday-model', 'A preset starts as a copy');
+  await edit(page, 'model-investigator-name', 'strong-model');
+  await page.getByLabel('Use a different validator model', { exact: true }).click();
+  await edit(page, 'model-validator-name', 'strong-validator');
+  // Moving the preset to another host must not take the shared key along.
+  await edit(page, 'model-investigator-endpoint', 'https://strong.example.com/v1');
+  // A switched-off validator comes back after visiting another preset.
+  const separate = page.getByLabel('Use a different validator model', { exact: true });
+  await separate.click();
+  await choose(page, 'Edit models of', 'Primary');
+  await choose(page, 'Edit models of', 'strong');
+  await separate.click();
+  assert.equal(await page.locator('#model-validator-name').inputValue(), 'strong-validator');
+  await choose(page, 'Edit models of', 'Primary');
+  assert.equal(await model.inputValue(), 'everyday-model', 'The primary models are untouched');
+  assert.equal(await page.locator('#model-validator-name').count(), 0);
+  let doc = await yaml();
+  assert.equal(doc.getIn(['model_presets', 'strong', 'investigator', 'model']), 'strong-model');
+  assert.equal(
+    doc.getIn(['model_presets', 'strong', 'investigator', 'api_key_env']),
+    'REVERA_STRONG_INVESTIGATOR_API_KEY',
+  );
+  assert.equal(doc.getIn(['models', 'investigator', 'api_key_env']), 'REVERA_MODEL_API_KEY');
+  assert.equal(doc.getIn(['model_presets', 'strong', 'validator', 'model']), 'strong-validator');
+  assert.equal(doc.hasIn(['models', 'validator']), false);
+  assert.match(doc.toString(), /everyday-model # Keep this comment/);
+  // Nor may the primary models take the preset's key to a new host.
+  await edit(page, 'model-investigator-endpoint', 'https://other.example.com/v1');
+  doc = await yaml();
+  assert.equal(doc.getIn(['models', 'investigator', 'api_key_env']), 'REVERA_INVESTIGATOR_API_KEY');
+  // The same holds when a copied preset already shares the generated name.
+  await page.getByRole('button', { name: 'Add preset', exact: true }).click();
+  await name.fill('copy');
+  await create.click();
+  await choose(page, 'Edit models of', 'Primary');
+  await edit(page, 'model-investigator-endpoint', 'https://third.example.com/v1');
+  doc = await yaml();
+  assert.equal(
+    doc.getIn(['models', 'investigator', 'api_key_env']),
+    'REVERA_INVESTIGATOR_2_API_KEY',
+  );
+  await choose(page, 'Edit models of', 'copy');
+  const copied = page.locator('section[aria-label="investigator"]');
+  await copied.getByText(/^Fallback models/).click();
+  await copied.getByRole('button', { name: 'Add fallback', exact: true }).click();
+  await edit(page, 'model-investigator-fallback-0-endpoint', 'https://fourth.example.com/v1');
+  doc = await yaml();
+  assert.equal(
+    doc.getIn(['model_presets', 'copy', 'investigator', 'fallback', 0, 'api_key_env']),
+    'REVERA_COPY_INVESTIGATOR_FALLBACK_0_API_KEY',
+    'A fallback moved to another host must not keep a shared key',
+  );
+  page.once('dialog', (dialog) => void dialog.accept());
+  await page.getByRole('button', { name: 'Remove this preset', exact: true }).click();
+  await choose(page, 'Default for reviews', 'strong');
+  await page.getByRole('button', { name: 'Save changes', exact: true }).click();
+  await page.getByText('Settings saved.', { exact: true }).waitFor();
+  await page.evaluate(async () => {
+    const { api } = await window.importDashboard('/src/lib/api.ts');
+    const test = api.test;
+    window.presetCalls = [];
+    api.test = (...args) => {
+      window.presetCalls.push(args);
+      return test(...args);
+    };
+  });
+  const card = page.locator('section[aria-label="investigator"]');
+  for (const preset of ['Primary', 'strong']) {
+    if (preset !== 'Primary') await choose(page, 'Edit models of', preset);
+    await card.getByRole('button', { name: 'Test connection', exact: true }).first().click();
+    await card.getByText('342 ms', { exact: true }).waitFor();
+  }
+  assert.deepEqual(
+    (await page.evaluate(() => window.presetCalls)).map((call) => call[2]),
+    ['primary', 'strong'],
+  );
+  await page.getByRole('link', { name: 'Pull requests', exact: true }).click();
+  await page
+    .getByRole('button', { name: /^Actions for northstar/ })
+    .first()
+    .click();
+  await page.getByText('Review with models', { exact: true }).waitFor();
+  // Not the default, so the menu choice itself is what gets recorded.
+  await page.getByRole('menuitem', { name: 'Primary', exact: true }).click();
+  await page.getByText(/^Review queued for/).waitFor();
+  const queued = await page.evaluate(async () => {
+    const { api } = await window.importDashboard('/src/lib/api.ts');
+    return (await api.jobs()).jobs[0];
+  });
+  assert.equal(queued.preset, 'primary');
+  // A repository can use its own preset; a revera.yaml brings its own models.
+  await page.getByRole('link', { name: 'Repositories', exact: true }).click();
+  await choose(page, 'Model preset for northstar/api', 'Primary');
+  await page.getByText('northstar/api: model preset saved.', { exact: true }).waitFor();
+  assert.equal(
+    await page.getByLabel('Model preset for northstar/billing', { exact: true }).count(),
+    0,
+  );
+  await page.getByRole('button', { name: 'Actions for northstar/api', exact: true }).click();
+  await page.getByRole('menuitem', { name: 'Review a pull request', exact: true }).click();
+  await page.getByText('Default (Primary)', { exact: true }).waitFor();
+  await page.getByRole('button', { name: 'Cancel', exact: true }).click();
+  await page.getByLabel('Select northstar/api', { exact: true }).check();
+  await page.getByLabel('Select northstar/docs', { exact: true }).check();
+  await choose(page, 'Set model preset for selected repositories', 'strong');
+  await page.getByText('Model preset set to strong for 2 repositories.', { exact: true }).waitFor();
+  await page.screenshot({ path: join(output, 'repositories-presets.png') });
+  // Setup tests the default preset, so it must edit that preset too.
+  await page.evaluate(async () => {
+    const { setMockStage } = await window.importDashboard('/src/lib/mock.ts');
+    setMockStage('configure');
+    const link = document.createElement('a');
+    link.href = '/setup';
+    document.body.append(link);
+    link.click();
+    link.remove();
+  });
+  await page.getByRole('heading', { name: 'Connect your review models', exact: true }).waitFor();
+  assert.equal(await model.inputValue(), 'strong-model');
+  await page.getByRole('link', { name: 'Open settings', exact: true }).click();
+  await page.getByRole('heading', { name: 'Settings', exact: true }).waitFor();
+  await page.getByRole('link', { name: 'Settings', exact: true }).click();
+  await choose(page, 'Edit models of', 'strong');
+  page.once('dialog', (dialog) => void dialog.accept());
+  await page.getByRole('button', { name: 'Remove this preset', exact: true }).click();
+  doc = await yaml();
+  assert.equal(doc.hasIn(['model_presets']), false);
+  await page.getByRole('button', { name: 'Save changes', exact: true }).click();
+  await page.getByText('Settings saved.', { exact: true }).waitFor();
+  // A repository's choice of the deleted preset is still shown and can be cleared.
+  await page.evaluate(async () => {
+    const { setMockStage } = await window.importDashboard('/src/lib/mock.ts');
+    setMockStage('done');
+  });
+  await page.getByRole('link', { name: 'Repositories', exact: true }).click();
+  const deleted = page.getByLabel('Model preset for northstar/api', { exact: true });
+  await deleted.getByText('strong (deleted)', { exact: true }).waitFor();
+  await choose(page, 'Model preset for northstar/api', 'Default (Primary)');
+  await page.getByText('northstar/api: model preset saved.', { exact: true }).waitFor();
+  await deleted.getByText('Default (Primary)', { exact: true }).waitFor();
+  const saved = await page.evaluate(async () => {
+    const { api } = await window.importDashboard('/src/lib/api.ts');
+    return (await api.serverSettings()).default_preset;
+  });
+  assert.equal(saved, null, 'Removing the default preset returns to the primary models');
   await context.close();
 }
 
@@ -682,11 +887,8 @@ async function checkAgentHandoff() {
       // The review may load before the authenticated layout subscribes to SSE.
       // Wait for that subscription before sending an event-only fixture update.
       await page.waitForFunction(async () => {
-        const { live } = await window.importDashboard('/src/lib/events.ts');
-        let connected = false;
-        const stop = live.subscribe((state) => (connected = state.connected));
-        stop();
-        return connected;
+        const { live } = await window.importDashboard('/src/lib/events.svelte.ts');
+        return live.connected;
       });
       await page.evaluate(async () => {
         const { setMockReviewStatus } = await window.importDashboard('/src/lib/mock.ts');
@@ -716,11 +918,8 @@ async function checkAgentHandoff() {
   await carried.context.grantPermissions(['clipboard-read', 'clipboard-write']);
   await carried.page.getByText('No accepted findings in this review.', { exact: true }).waitFor();
   await carried.page.waitForFunction(async () => {
-    const { live } = await window.importDashboard('/src/lib/events.ts');
-    let connected = false;
-    const stop = live.subscribe((state) => (connected = state.connected));
-    stop();
-    return connected;
+    const { live } = await window.importDashboard('/src/lib/events.svelte.ts');
+    return live.connected;
   });
   await carried.page.evaluate(async () => {
     const { setMockReviewCarried } = await window.importDashboard('/src/lib/mock.ts');
@@ -788,6 +987,92 @@ async function checkAgentHandoff() {
   await carried.page.getByRole('checkbox').uncheck();
   await carried.page.getByText('Select at least one finding to fix.', { exact: true }).waitFor();
   await carried.context.close();
+}
+
+// The server rejects API-only embedding tuning with an on-device backend; switching keeps
+// everything else and restores the tuning if the API backend is chosen again.
+const embeddingTuning = { max_concurrent_requests: 4, max_in_flight_inputs: 32, timeout_secs: 120 };
+function tunedApiYaml(yaml) {
+  const doc = parseDocument(yaml);
+  doc.setIn(['vera', 'enabled'], true);
+  doc.setIn(['vera', 'backend'], 'api');
+  doc.setIn(
+    ['vera', 'embedding'],
+    doc.createNode({
+      base_url: 'https://embedding.example.com/v1',
+      model: 'embedding-model',
+      api_key_env: 'OPENAI_API_KEY',
+      ...embeddingTuning,
+    }),
+  );
+  doc
+    .getIn(['vera', 'embedding'])
+    .items.find((pair) => pair.key.value === 'max_concurrent_requests').key.commentBefore =
+    ' Provider rate limit';
+  doc.setIn(
+    ['vera', 'reranker'],
+    doc.createNode({
+      base_url: 'https://rerank.example.com/v1',
+      model: 'rr',
+      api_key_env: 'RR_KEY',
+    }),
+  );
+  return doc.toString();
+}
+function withoutTuning(yaml, backend) {
+  const value = parseDocument(yaml).toJS();
+  value.vera.backend = backend;
+  for (const key of Object.keys(embeddingTuning)) delete value.vera.embedding[key];
+  return value;
+}
+async function editorYaml(page) {
+  await page.getByRole('tab', { name: 'Advanced', exact: true }).click();
+  return page.locator('#yaml-editor').inputValue();
+}
+async function checkEmbeddingTuningSwitch() {
+  const { context, page } = await open('/settings');
+  await page.getByRole('heading', { name: 'Settings', exact: true }).waitFor();
+  const seeded = tunedApiYaml((await savedConfig(page)).toString());
+  await page.getByRole('tab', { name: 'Advanced', exact: true }).click();
+  await page.locator('#yaml-editor').fill(seeded);
+  await page.getByRole('tab', { name: 'Retrieval', exact: true }).click();
+  await choose(page, 'Embedding backend', 'Blink Code (on-device, int8)');
+  assert.deepEqual(
+    parseDocument(await editorYaml(page)).toJS(),
+    withoutTuning(seeded, 'blink-code'),
+    'Blink drops only the API-only embedding tuning',
+  );
+  await page.getByRole('tab', { name: 'Retrieval', exact: true }).click();
+  await choose(page, 'Embedding backend', 'API endpoint');
+  const restored = await editorYaml(page);
+  assert.deepEqual(parseDocument(restored).toJS(), parseDocument(seeded).toJS());
+  assert.ok(restored.includes('# Provider rate limit'), 'Restored tuning keeps its comment');
+  await page.getByRole('tab', { name: 'Retrieval', exact: true }).click();
+  await choose(page, 'Embedding backend', 'Potion Code (on-device)');
+  await choose(page, 'Embedding backend', 'Blink Code (on-device, int8)');
+  await page.getByRole('button', { name: 'Save changes', exact: true }).click();
+  await page.getByText('Settings saved.', { exact: true }).waitFor();
+  assert.deepEqual((await savedConfig(page)).toJS(), withoutTuning(seeded, 'blink-code'));
+
+  // Setup uses the same document: seed a tuned API config, then reach the wizard.
+  await page.evaluate(async (yaml) => {
+    const { api } = await window.importDashboard('/src/lib/api.ts');
+    const { setMockStage } = await window.importDashboard('/src/lib/mock.ts');
+    await api.saveConfig(yaml);
+    setMockStage('configure');
+  }, seeded);
+  await page.getByRole('link', { name: 'Reviews', exact: true }).click();
+  await page.getByRole('heading', { name: 'Connect your review models', exact: true }).waitFor();
+  await page.locator('summary').filter({ hasText: 'Repository search' }).click();
+  await choose(page, 'Embedding backend', 'Blink Code (on-device, int8)');
+  await page.getByRole('button', { name: 'Test connections', exact: true }).click();
+  await page.getByText('All tested connections are working.', { exact: true }).waitFor();
+  assert.deepEqual((await savedConfig(page)).toJS(), withoutTuning(seeded, 'blink-code'));
+  await choose(page, 'Embedding backend', 'API endpoint');
+  await page.getByRole('button', { name: 'Test connections', exact: true }).click();
+  await page.getByText('All tested connections are working.', { exact: true }).waitFor();
+  assert.deepEqual((await savedConfig(page)).toJS(), parseDocument(seeded).toJS());
+  await context.close();
 }
 
 async function checkThemeAndRetrievalLink() {
@@ -1047,6 +1332,9 @@ async function checkDashboardQol() {
       example: renderSummary(
         '## Revera review\n\n**Status: complete** — 1 new finding\n\n- **[medium]** `slop/compare.go`:146 — Negative deltas\n\n> Review incomplete: investigator reported 1 unchecked area(s).\n\n### Resolved since last review\n\n- shortSHA panics on abbreviated commits\n\n_Timing: total 75s_\n\n<sub>revera · strategy baseline</sub>',
       ),
+      handoff: renderSummary(
+        'Before\n\n<details><summary>Fix with your coding agent</summary>\n\n```text\nclaim\n```\n\n</details>\n\n**Want Revera to fix these?**\n',
+      ),
     };
   });
   assert.equal(rendered.xss.includes('<img'), false);
@@ -1062,6 +1350,7 @@ async function checkDashboardQol() {
   for (const tag of ['<ul>', '<blockquote>', '<code>', '<h4>', 'summary-footer'])
     assert.ok(rendered.example.includes(tag));
   assert.equal(rendered.example.includes('##'), false);
+  assert.equal(rendered.handoff, '<p>Before</p>');
   await page.goto(`${base}/reviews?repo=northstar%2Fapi&status=complete&kind=review&q=%23227`);
   await page.waitForFunction(
     () => document.querySelector('.result-count')?.textContent === '1 job',
@@ -1393,8 +1682,14 @@ try {
   if (!emptyYaml && !process.argv.includes('--screenshots-only')) await checkDashboardQol();
   if (!emptyYaml && !process.argv.includes('--screenshots-only')) await checkAuditSettings();
   if (!process.argv.includes('--screenshots-only')) await checkThemeAndRetrievalLink();
+  if (!emptyYaml && !process.argv.includes('--screenshots-only'))
+    await checkEmbeddingTuningSwitch();
   if (!process.argv.includes('--screenshots-only')) await checkWizardReranker();
-  if (!process.argv.includes('--screenshots-only')) await checkFallbacksAndWebSearch();
+  if (!process.argv.includes('--screenshots-only')) {
+    await checkSeparateValidatorSwitch();
+    await checkModelPresets();
+    await checkFallbacksAndWebSearch();
+  }
   if (!emptyYaml && !process.argv.includes('--checks-only')) {
     for (const scheme of ['light', 'dark']) {
       await shot(
@@ -1466,6 +1761,9 @@ try {
     }
     {
       const { context, page } = await open('/', 'dark', { width: 390, height: 844 });
+      const version = page.getByRole('link', { name: /^Revera \d+\.\d+\.\d+$/ });
+      await version.waitFor();
+      assert.match(await version.getAttribute('href'), /\/releases\/tag\/v\d+\.\d+\.\d+$/);
       await page.getByRole('heading', { name: 'Overview', exact: true }).waitFor();
       assert.equal(
         await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth),
@@ -1578,7 +1876,7 @@ try {
       ['dark', { width: 390, height: 844 }],
     ]) {
       const { context, page } = await open('/reviews', scheme, viewport);
-      const status = page.getByRole('button', { name: 'Status', exact: true });
+      const status = page.getByRole('combobox', { name: 'Status', exact: true });
       await status.focus();
       await status.press('Space');
       const menu = page.getByRole('listbox');
@@ -1617,7 +1915,7 @@ try {
         'All statuses',
         'Empty value retains its display label',
       );
-      const kind = page.getByRole('button', { name: 'Job kind', exact: true });
+      const kind = page.getByRole('combobox', { name: 'Job kind', exact: true });
       await kind.click();
       await page.getByRole('option', { name: 'Indexes only', exact: true }).click();
       await page.getByRole('button', { name: 'Clear filters', exact: true }).click();
@@ -1625,7 +1923,7 @@ try {
         () => document.querySelector('.result-count')?.textContent === '7 jobs',
       );
       assert.equal(await kind.innerText(), 'Reviews and indexes', 'Clear filters resets Select');
-      const repo = page.getByRole('button', { name: 'Repository', exact: true });
+      const repo = page.getByRole('combobox', { name: 'Repository', exact: true });
       await repo.click();
       await page.getByRole('option', { name: 'northstar/api', exact: true }).click();
       await page.waitForFunction(
@@ -1760,7 +2058,7 @@ try {
     console.log(
       'PASS: setup link authorization/copy, labelled keyboard selects in both themes/mobile, ' +
         'empty filters, wizard, YAML/comments/reasoning, secret dialog, server settings, ' +
-        'trigger/mode defaults and overrides, mention notice/commands, fallback editor/tests, ' +
+        'trigger/mode defaults and overrides, mention notice/commands, model presets, fallback editor/tests, ' +
         'web search, manual/rerun modes, live updates, audit settings, repository sorting/filtering/bulk, ' +
         'review search/URL, safe markdown, overview period/sidebar persistence, budget previews, no browser runtime errors.',
     );

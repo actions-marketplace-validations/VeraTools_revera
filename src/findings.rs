@@ -62,7 +62,7 @@ pub struct Finding {
     pub introduced_by_change: bool,
     #[serde(default)]
     pub supporting_evidence: Vec<Evidence>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "lenient_string_vec")]
     pub counterevidence_checked: Vec<String>,
     #[serde(default)]
     pub validation_status: Option<ValidationStatus>,
@@ -99,9 +99,12 @@ impl Finding {
         self.source == "carried" && self.validation_status.is_none()
     }
 
-    /// hex(sha256(file + "\0" + defect_key))[..12]
+    /// Use the same identity as the redacted report and persisted review state.
     pub fn id(&self) -> String {
-        finding_id(&self.file, &self.defect_key)
+        finding_id(
+            &crate::redact::text(&self.file),
+            &crate::redact::text(&self.defect_key),
+        )
     }
 }
 
@@ -116,7 +119,7 @@ pub fn finding_id(file: &str, defect_key: &str) -> String {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Verdict {
     pub validation_status: ValidationStatus,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "lenient_string_vec")]
     pub counterevidence_checked: Vec<String>,
     #[serde(default)]
     pub severity: Option<Severity>,
@@ -199,6 +202,22 @@ pub fn accepted_counts_json(report: &serde_json::Value) -> AcceptedCounts {
     count_severities(accepted_values(report).map(|f| f["severity"].as_str().unwrap_or("")))
 }
 
+fn has_unsafe_suggestion_char(s: &str) -> bool {
+    s.chars().any(|c| {
+        (c.is_control() && c != '\n' && c != '\t')
+            || matches!(
+                c,
+                '\u{202A}'..='\u{202E}'
+                    | '\u{2066}'..='\u{2069}'
+                    | '\u{200B}'..='\u{200F}'
+                    | '\u{2060}'..='\u{2064}'
+                    | '\u{061C}'
+                    | '\u{FEFF}'
+                    | '\u{E0000}'..='\u{E007F}'
+            )
+    })
+}
+
 /// Fail closed unless this is an exact, small replacement of added RIGHT-side lines.
 pub fn checked_suggestion(
     f: &Finding,
@@ -218,11 +237,11 @@ pub fn checked_suggestion(
         || s.replacement.len() > 2000
         || s.replacement.lines().count() > 20
         || [&s.original, &s.replacement].iter().any(|v| {
-            v.contains(['\0', '\r'])
+            has_unsafe_suggestion_char(v)
                 || v.contains("<!--")
                 || crate::redact::text(v).as_ref() != v.as_str()
         })
-        || crate::tools::glob_set(crate::config::SENSITIVE_GLOBS).is_match(&f.file)
+        || crate::tools::is_sensitive_path(&f.file)
     {
         return None;
     }
@@ -250,12 +269,30 @@ fn lenient_fix<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<String>,
     })
 }
 
-fn normalize_title(t: &str) -> Vec<String> {
-    t.to_lowercase()
-        .split(|c: char| !c.is_alphanumeric())
-        .filter(|w| !w.is_empty())
-        .map(|w| w.to_string())
-        .collect()
+fn lenient_string_vec<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Vec<String>, D::Error> {
+    let strings_only = |items: Vec<serde_json::Value>| -> Result<Vec<String>, D::Error> {
+        items
+            .into_iter()
+            .map(|v| match v {
+                serde_json::Value::String(s) => Ok(s),
+                _ => Err(serde::de::Error::custom(
+                    "counterevidence_checked items must be strings",
+                )),
+            })
+            .collect()
+    };
+    match serde_json::Value::deserialize(d)? {
+        serde_json::Value::Null => Ok(vec![]),
+        serde_json::Value::Array(items) => strings_only(items),
+        serde_json::Value::String(s) => match serde_json::from_str::<serde_json::Value>(&s) {
+            Ok(serde_json::Value::Array(items)) => strings_only(items),
+            _ if !s.trim().is_empty() => Ok(vec![s]),
+            _ => Ok(vec![]),
+        },
+        _ => Err(serde::de::Error::custom(
+            "counterevidence_checked must be an array of strings or a string",
+        )),
+    }
 }
 
 fn lines_overlap(a: &Finding, b: &Finding) -> bool {
@@ -265,14 +302,21 @@ fn lines_overlap(a: &Finding, b: &Finding) -> bool {
 }
 
 fn titles_similar(a: &str, b: &str) -> bool {
-    let ta = normalize_title(a);
-    let tb = normalize_title(b);
-    if ta.is_empty() || tb.is_empty() {
+    // Repeated words must not give one scout extra votes or make the
+    // decision depend on which scout finished first.
+    fn words(title: &str) -> impl Iterator<Item = &str> {
+        title
+            .split(|c: char| !c.is_alphanumeric())
+            .filter(|w| !w.is_empty())
+    }
+    let (a, b) = (a.to_lowercase(), b.to_lowercase());
+    let total = words(&a).count().max(words(&b).count());
+    let a: std::collections::HashSet<_> = words(&a).collect();
+    let b: std::collections::HashSet<_> = words(&b).collect();
+    if a.is_empty() || b.is_empty() {
         return false;
     }
-    let shared = ta.iter().filter(|w| tb.contains(w)).count();
-    let denom = ta.len().max(tb.len()) as f64;
-    (shared as f64 / denom) >= 0.6
+    a == b || a.intersection(&b).count() * 5 >= total * 3
 }
 
 /// Merge candidates: same file and (same defect_key OR overlapping line ranges
@@ -314,7 +358,7 @@ pub fn collapse(candidates: Vec<Finding>) -> Vec<Finding> {
                         o.sources.push(s);
                     }
                 }
-                // keep longer claim/title
+                // Keep the more detailed claim for the validator.
                 if c.claim.len() > o.claim.len() {
                     o.claim = c.claim;
                 }

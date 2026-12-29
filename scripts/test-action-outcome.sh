@@ -11,6 +11,7 @@ good="$tmp/good.json"
 cat > "$good" <<'EOF'
 {"status":"complete","plan":{"summary_markdown":"## Revera review\n"},"findings":[
   {"validation_status":"accepted"},
+  {"validation_status":"accepted","duplicate_of":"0123456789ab"},
   {"validation_status":"rejected"},
   {"validation_status":"accepted"}
 ]}
@@ -51,6 +52,25 @@ run 101 "$good" failed; expect "101/failed" 1 failed   0 ""
 run 127 "$good" failed; expect "127/failed" 1 failed   0 ""
 run 137 "$good" failed; expect "137/failed" 1 failed   0 ""
 
+# exit 1 with a report that says failed (no model call succeeded): the report
+# is kept for its reason, and never counts findings
+failed_report="$tmp/failed.json"
+printf '%s\n' '{"status":"failed","plan":{"summary_markdown":"## Revera review\n\nauthentication failed\n"},"findings":[{"validation_status":"accepted"}]}' > "$failed_report"
+run 1 "$failed_report" failed;  expect "1/failed-report" 1 failed 0 "$failed_report"
+run 1 "$failed_report" partial; expect "1/failed-report/partial" 1 failed 0 "$failed_report"
+run 1 "$failed_report" never;   expect "1/failed-report/never" 0 failed 0 "$failed_report"
+run 137 "$failed_report" failed; expect "137/failed-report" 1 failed 0 ""
+ln -s "$failed_report" "$tmp/failed-link.json"
+run 1 "$tmp/failed-link.json" failed; expect "1/failed-symlink" 1 failed 0 ""
+run 1 "$corrupt" failed; expect "1/corrupt" 1 failed 0 ""
+: > "$tmp/failed-summary"
+GITHUB_STEP_SUMMARY="$tmp/failed-summary" GITHUB_OUTPUT="$tmp/out.txt" \
+    "$HERE/action-outcome.sh" 1 "$failed_report" never >/dev/null 2>&1
+if ! grep -qx 'authentication failed' "$tmp/failed-summary" || grep -q 'before writing a report' "$tmp/failed-summary"; then
+    echo "FAIL: failed review reason not in the step summary" >&2
+    fails=$((fails + 1))
+fi
+
 # fail-on: partial fails anything but complete
 run 0 "$good" partial;  expect "0/partial"  0 complete 2 "$good"
 run 2 "$good" partial;  expect "2/partial"  1 partial  2 "$good"
@@ -66,6 +86,8 @@ run 0 "$good" sometimes; [ "$rc" = 1 ] || { echo "FAIL: invalid fail-on accepted
 # exit 0 without a report is not a complete review
 run 0 "$missing" failed; expect "0/no-report" 1 failed 0 ""
 run 2 "$missing" never;  expect "2/no-report" 0 failed 0 ""
+ln -s "$good" "$tmp/link.json"
+run 0 "$tmp/link.json" failed; expect "0/symlink" 1 failed 0 ""
 
 # corrupt or shape-less report: the outcome cannot be verified -> failed,
 # no findings, no report path
@@ -74,6 +96,11 @@ run 2 "$corrupt" never;  expect "2/corrupt" 0 failed 0 ""
 shapeless="$tmp/shapeless.json"
 echo '{"findings": "nope"}' > "$shapeless"
 run 0 "$shapeless" failed; expect "0/shapeless" 1 failed 0 ""
+nonobj="$tmp/nonobj.json"
+printf '%s\n' '{"findings": [null], "plan": {"summary_markdown": "## Revera review\n"}}' > "$nonobj"
+run 0 "$nonobj" failed; expect "0/non-object-finding" 1 failed 0 ""
+mkdir "$tmp/dir-report.json"
+run 0 "$tmp/dir-report.json" failed; expect "0/dir-report" 1 failed 0 ""
 
 # Index runs have no report, never findings, and only exit 0 is complete.
 run 0 - failed;  expect "index/0/failed" 0 complete 0 ""
@@ -91,6 +118,45 @@ if ! grep -q 'Status: complete' "$tmp/summary" || grep -q 'Status: failed' "$tmp
     fails=$((fails + 1))
 fi
 
+# Complete reviews append the plan's summary_markdown to GITHUB_STEP_SUMMARY.
+: > "$tmp/review-summary"
+GITHUB_STEP_SUMMARY="$tmp/review-summary" GITHUB_OUTPUT="$tmp/out.txt" \
+    "$HERE/action-outcome.sh" 0 "$good" failed >/dev/null
+if ! grep -qx '## Revera review' "$tmp/review-summary"; then
+    echo "FAIL: complete review summary_markdown not appended" >&2
+    fails=$((fails + 1))
+fi
+
+# An unwritable step summary warns without echoing its content and keeps the
+# outcome and exit status.
+private="$tmp/private.json"
+printf '%s\n' '{"plan":{"summary_markdown":"PRIVATE-SUMMARY-TEXT"},"findings":[{"validation_status":"accepted"}]}' > "$private"
+mkdir "$tmp/summary-dir"
+for args in "0 $private failed" "0 - failed" "1 $missing never"; do
+    set +e
+    # shellcheck disable=SC2086
+    GITHUB_STEP_SUMMARY="$tmp/summary-dir" GITHUB_OUTPUT="$tmp/out.txt" \
+        "$HERE/action-outcome.sh" $args >"$tmp/stdout" 2>"$tmp/stderr"
+    rc=$?
+    set -e
+    if [ "$rc" != 0 ] || ! grep -q 'warning: could not append' "$tmp/stderr" \
+        || grep -q 'PRIVATE-SUMMARY-TEXT' "$tmp/stderr" "$tmp/stdout"; then
+        echo "FAIL: unwritable summary ($args) -> rc=$rc: $(cat "$tmp/stderr")" >&2
+        fails=$((fails + 1))
+    fi
+done
+
+mkdir "$tmp/checkout"
+cd "$tmp/checkout"
+for path in .revera .vera .revera/vera-cache.json .revera/report.json; do
+    mkdir -p "$(dirname "$path")"
+    ln -s "$tmp/missing" "$path"
+    if "$HERE/action-mode.sh" pull_request >/dev/null 2>&1; then
+        echo "FAIL: accepted symlink at $path" >&2
+        fails=$((fails + 1))
+    fi
+    rm "$path"
+done
 for event in pull_request pull_request_target push schedule workflow_dispatch; do
     case "$event" in pull_request*) want=review ;; *) want=index ;; esac
     if ! mode=$("$HERE/action-mode.sh" "$event") || [ "$mode" != "$want" ]; then

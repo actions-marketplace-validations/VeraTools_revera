@@ -20,7 +20,7 @@ content affects review identity, not the Vera index cache.
 
 ```text
 1. diff       base…head (merge-base; fetch more history if needed)
-2. retrieve   optional `vera update` on the exact head; lexical tools always
+2. retrieve   optional `vera index` / `vera update` on the exact head; lexical tools always
 3. investigate  agent loop with read-only tools → candidate findings
 4. validate   one fresh-context agent per candidate → accepted | rejected | uncertain
 5. reconcile  anchor to diff lines, dedupe, resolve/reopen against prior state
@@ -32,15 +32,20 @@ trees are refused rather than reviewed approximately. In GitHub Actions this
 means checking out `pull_request.head.sha`, not the merge ref. If no merge base
 is found, Revera fetches more history (`--deepen=200`, then `--unshallow`).
 It fails if there is still no merge base; it never falls back to a two-dot diff.
+Binary files and mode-only changes have no content to review. They are listed as
+not checked, without changing the review status. A diff over
+[`review.max_diff_bytes`](configuration.md#review) is trimmed, and omitted
+files make the review `partial`.
 
 **Retrieval.** Every run has lexical tools over the tracked files of the
 head tree (`grep_repo`, `find_files`, `read_file`, `diff_context`,
 `list_changed_files`; `.git`, `.revera` and Vera's `.vera*` directories
-excluded). When a `vera:` block is configured, Revera runs `vera update .`
-once before any model call and adds `vera_search`, `vera_references`,
-`vera_grep` and `vera_overview`. Models cannot rebuild the index. If Vera is missing, fails or times out, the
-run continues lexical-only and is marked `partial` with "semantic retrieval
-unavailable".
+excluded). When a `vera:` block is configured, Revera runs `vera index .` or
+`vera update .` (retrying with `vera index .` when an update reports an
+incompatible index) once before any model call and adds `vera_search`,
+`vera_references`, `vera_grep` and `vera_overview`. Models cannot rebuild the
+index. If Vera is missing, fails or times out, the run continues lexical-only
+and is marked `partial` with "semantic retrieval unavailable".
 
 **Investigate.** The investigator reads the diff, explores with tools inside
 a tool-call and wall-clock budget, and ends by calling `submit_findings`
@@ -57,15 +62,18 @@ opt-in. Investigation and fresh validation share bounded requests with validator
 capacity reserved; planning and synthesis have no web access. See
 [configuration](configuration.md#web_search) for the third-party data boundary.
 
-**Validate.** Candidates are first collapsed (same file, overlapping lines,
-same `defect_key`), then each one is given to a validator agent that starts
-from an empty conversation: it sees the claim, the diff and the PR's title
+**Validate.** Every candidate is checked again in a fresh conversation before
+it can be published. Candidates are first collapsed (same file, overlapping
+lines, same `defect_key`), then each one is given to a validator agent that
+starts from an empty conversation: it sees the claim, the diff and the PR's title
 and description (as untrusted text), has the same tools, and must
 re-establish the defect from the code before returning `accepted`. A
 finding that only restates the change the PR says it intends is rejected;
 a claim that the intent is implemented wrongly is not. A verdict that does
-not parse is returned to the validator once for a corrected submission. By default the validator uses the investigator's route, so a
-single configured model still gets an independent second look; configure
+not parse is returned to the validator once for a corrected submission.
+
+By default the validator uses the investigator's route, so the same model
+checks its own candidate without seeing its earlier conversation. Configure
 `models.validator` to use a different model. Only `accepted` findings are
 published. `uncertain` findings stay in the report and are listed in the
 summary only when `review.publish_uncertain` is on. Optional per-role
@@ -138,10 +146,17 @@ comments or checks.
 |---|---|
 | `complete` | every stage finished; zero findings means "reviewed, nothing found" |
 | `partial` | something was not checked: budget, provider error, retrieval unavailable, malformed model output, skipped fork; optional deduplication failure or budget exhaustion instead keeps all accepted findings without making the review partial |
-| `failed` | configuration/setup error or crash; no trustworthy report |
+| `failed` | no model call succeeded (bad key, wrong model or endpoint, outage, timeouts), or a configuration/setup error or crash with no trustworthy report |
 
 The dashboard also labels jobs `queued`, `running`, `cancelled` or `skipped`.
 Skipped or cancelled work is not a completed review, even when it has no findings.
+
+A run with no successful model call still writes its report, with the reason.
+Stored findings are left as they were and the next run reviews again. A model
+reply that Revera cannot act on, such as prose instead of a submission or output
+cut off at `max_output_tokens`, still counts as a successful call, so that run
+stays `partial`. An incomplete run that made no model call is also `partial`. A response that is not
+a model reply, such as a web page from a wrong `base_url`, does not count.
 
 The CLI exits 0 / 2 / other respectively; the Action normalises a missing or
 unparseable report to `failed` and applies `fail-on` to the result. The run
@@ -274,7 +289,7 @@ model in a new conversation or a separate `models.validator` route.
 
 Delegated review uses `models.lead` and `models.workers`, both inheriting the
 investigator when omitted. Planning has read-only repository tools, no web
-access and a six-call tool budget; synthesis has `read_file`.
+access and a six-call tool budget; synthesis has `read_file` (and `read_skill` when repository skills are listed).
 A failed worker creates a coverage gap and makes the run partial. Panel uses
 named `models.scouts` with labels from `panel.focuses`, in order; a single
 scout runs once per label. There is no voting: a claim from one scout still
@@ -282,42 +297,57 @@ goes to validation.
 
 In the [strategy evaluation](evaluation.md#strategy-and-retrieval-comparison-meta-muse-spark-on-every-route),
 multiple lanes did not improve recall and cost more. Panels also produced
-more false positives. Measure a benefit on your own repositories before
-choosing them. Route and budget keys are in the
-[configuration reference](configuration.md#delegated-and-panel).
+more false positives. Those earlier tests used homogeneous or unspecialized
+lanes (unlike the built-in `deep` profile's five playbook-skill lanes, which
+trade higher request volume and noise risk for broader coverage). Measure a
+benefit on your own repositories before choosing them. Route and budget keys
+are in the [configuration reference](configuration.md#delegated-and-panel).
 
 ## Vera integration
 
-`vera:` configuration becomes the subprocess environment (`backend: api`
+`vera:` configuration becomes the subprocess environment (on-device `local`
+and `blink-code` run without external embedding endpoints; `backend: api`
 sets `VERA_BACKEND=api` plus `EMBEDDING_*`/`RERANKER_*` from the configured
 env names). `.revera/vera-cache.json` records Vera version, backend,
-embedding model and vector dimension and is rewritten only after a
-successful, health-checked index or update; a restored cache that does not
-match is discarded. `revera cache-key` hashes only the index-shaping
-configuration (backend, embedding origin and model, excludes, Vera
-version) so the Action's cache survives investigator, validator, reranker,
-prompt, budget and credential-name changes; it prints
-`disabled` when Vera is off, and the Action then skips the Vera download
-entirely.
+embedding model, vector dimension and `index_key`, and is rewritten only after a
+successful, health-checked index or update. A restored or existing `.vera`
+index without matching `vera-cache.json` metadata or whose `vera update` reports
+an incompatible format or provider is rebuilt via `vera index`, an unhealthy
+index is discarded so the next review rebuilds it cleanly (leaving the current
+run lexical-only), and transient update or health-probe timeouts keep the warm
+index intact. `revera cache-key` hashes only the index-shaping configuration
+(backend, embedding origin and model, excludes, Vera version) so the Action's
+cache survives investigator, validator, reranker, prompt, budget and
+credential-name changes; it prints `disabled` when Vera is off, and the Action
+then skips the Vera download entirely.
 
 ## Code map
 
 ```text
 src/
+  agent.rs      bounded tool-calling loop
   cli.rs        serve | review | index | doctor | cache-key | cache-info
   config.rs     revera.yaml schema, env expansion, profiles, effective validation
-  git.rs        git subprocesses: revisions, merge-base, diff, patch and tree ids, grep
   diff.rs       unified diff → hunks → reviewable lines
-  vera.rs       external `vera` executable: version, update, search, references
-  provider/     ModelClient: openai-chat, openai-responses, anthropic, gemini, scripted
-  tools.rs      read-only tool set exposed to models
-  agent.rs      bounded tool-calling loop
-  pipeline/     baseline | delegated | panel → candidates → validation → anchoring
   findings.rs   finding and verdict schema, ids, candidate collapsing
-  handoff.rs    accepted-finding instructions shared by dashboard and GitHub
-  state.rs      review state and review key
+  fix/          sandboxed fix generation, patch policy checks and verification
+  fsutil.rs     symlink-safe, atomic repo and state file operations
+  git.rs        git subprocesses: revisions, merge-base, diff, patch and tree ids, grep
   github/       event parsing, API, publication, state marker
+  guidance.rs   base-commit REVIEW.md / AGENTS.md / CLAUDE.md and skills loader
+  handoff.rs    accepted-finding instructions shared by dashboard and GitHub
+  pipeline/     baseline | delegated | panel → candidates → validation → anchoring
+  playbook.rs   built-in and operator-override reviewer playbook loader
+  provider/     ModelClient: openai-chat, openai-responses, anthropic, gemini, scripted
+  redact.rs     credential registration and text/JSON redaction
   report.rs     run report + summary rendering
-  server/       GitHub App, dashboard API, review queue and external PR tracking
-prompts/        investigator, validator, lead, worker, scout prompts
+  server/       GitHub App, dashboard API, review queue, fixes and external PR tracking
+  state.rs      review state and review key
+  timeutil.rs   UTC RFC 3339 / RFC 2822 and timestamp helpers
+  timing.rs     per-phase duration recorder
+  tools.rs      read-only tool set exposed to models
+  vera.rs       external `vera` executable: version, index, update, search, references
+  web.rs        bounded, opt-in external web search and page reads
+playbook/       built-in reviewer method and twelve defect-class skills
+prompts/        investigator, validator, recheck, dedup, lead, worker and focus prompts
 ```

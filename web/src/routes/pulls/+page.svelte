@@ -1,7 +1,7 @@
 <script lang="ts">
   import { onMount, untrack } from 'svelte';
   import { page } from '$app/state';
-  import { afterNavigate, replaceState } from '$app/navigation';
+  import { afterNavigate, goto } from '$app/navigation';
   import { Search, RefreshCw } from '@lucide/svelte';
   import { api, errorMessage } from '#lib/api';
   import { live } from '#lib/events';
@@ -27,6 +27,10 @@
   let drafts = $state(true),
     bots = $state(true);
   let generation = 0;
+  let seenJob = live.job;
+  let seenFix = live.fix;
+  let seenRepos = live.repos;
+  let seenResync = live.resync;
   const groups = [
     { value: '', label: 'All' },
     { value: 'needs_review', label: 'Needs review' },
@@ -81,7 +85,10 @@
     search = q = repo = segment = '';
     drafts = bots = true;
   }
-  afterNavigate(readQuery);
+  // Our own shallow URL updates also fire afterNavigate, but leave page.url unchanged.
+  afterNavigate(({ type, shallow }) => {
+    if (type !== 'goto' || !shallow) readQuery();
+  });
   $effect(() => {
     const value = search;
     const timer = setTimeout(() => (q = value), 250);
@@ -95,7 +102,8 @@
       if (value) url.searchParams.set(key, value);
       else url.searchParams.delete(key);
     }
-    if (url.href !== window.location.href) replaceState(url, {});
+    if (url.href !== window.location.href)
+      void goto(url, { state: {}, shallow: true, replace: true });
   });
   async function load() {
     const current = ++generation;
@@ -127,8 +135,15 @@
     void load();
   });
   $effect(() => {
-    const { job, fix, repos } = $live;
-    if (!job && !fix && !repos) return;
+    const job = live.job;
+    const fix = live.fix;
+    const repos = live.repos;
+    const resync = live.resync;
+    if (job === seenJob && fix === seenFix && repos === seenRepos && resync === seenResync) return;
+    seenJob = job;
+    seenFix = fix;
+    seenRepos = repos;
+    seenResync = resync;
     const timer = setTimeout(() => untrack(() => void load()), 500);
     return () => clearTimeout(timer);
   });
@@ -155,11 +170,12 @@
         class="helper"
         datetime={inbox.refreshed_at}
         title={new Date(inbox.refreshed_at).toLocaleString()}
-        >Updated {relative(inbox.refreshed_at).toLowerCase()}</time
-      >{/if}
-    <button class="button" disabled={refreshing} onclick={() => void refresh()}
-      ><RefreshCw size={14} />{refreshing ? 'Refreshing…' : 'Refresh'}</button
-    >
+      >
+        Updated {relative(inbox.refreshed_at).toLowerCase()}
+      </time>{/if}
+    <button class="button" disabled={refreshing} onclick={() => void refresh()}>
+      <RefreshCw size={14} />{refreshing ? 'Refreshing…' : 'Refresh'}
+    </button>
   </div>
 </div>
 <div class="filters pull-filters">
@@ -173,21 +189,24 @@
   </div>
   <SelectField id="pull-repo" label="Repository" bind:value={repo} options={repoOptions} />
   <div class="visibility-filters">
-    <label><input type="checkbox" bind:checked={drafts} />Drafts</label><label
-      ><input type="checkbox" bind:checked={bots} />Bot authors</label
-    >
+    <label><input type="checkbox" bind:checked={drafts} />Drafts</label><label>
+      <input type="checkbox" bind:checked={bots} />Bot authors
+    </label>
   </div>
 </div>
 <div class="inbox-tabs">
   <div class="segmented" role="group" aria-label="Filter by review state">
     {#each segments as item}<button
         aria-pressed={segment === item.value}
-        onclick={() => (segment = item.value)}>{item.label} <span>{item.count}</span></button
-      >{/each}
+        onclick={() => (segment = item.value)}
+      >
+        {item.label} <span>{item.count}</span>
+      </button>{/each}
   </div>
-  <span class="result-count"
-    >{filtered.length} {filtered.length === 1 ? 'pull request' : 'pull requests'}</span
-  >
+  <span class="result-count">
+    {filtered.length}
+    {filtered.length === 1 ? 'pull request' : 'pull requests'}
+  </span>
 </div>
 {#if notice.state.error}<Notice message={notice.state.error} retry={load} />{/if}
 {#if notice.state.message}<Notice message={notice.state.message} kind="success" />{/if}
@@ -200,17 +219,21 @@
         <div class="pull-copy">
           <a class="row-title" href={pullPath(pull)}>{pull.title}</a>
           <div class="pull-badges">
-            <span class="helper">#{pull.number}</span>{#if pull.draft}<span class="badge"
-                >Draft</span
-              >{/if}{#if pull.fork}<span class="badge">Fork</span
-              >{/if}{#each pull.labels.slice(0, 3) as label}<span class="badge">{label}</span
-              >{/each}
+            <span class="helper">#{pull.number}</span>{#if pull.draft}<span class="badge">
+                Draft
+              </span>{/if}{#if pull.fork}<span class="badge">
+                Fork
+              </span>{/if}{#each pull.labels.slice(0, 3) as label}<span class="badge">
+                {label}
+              </span>{/each}
           </div>
           <div class="row-meta">
             <span>{pull.repo}</span><span>·</span><span>{pull.author}</span><span>·</span><time
               datetime={pull.updated_at}
-              title={new Date(pull.updated_at).toLocaleString()}>{relative(pull.updated_at)}</time
+              title={new Date(pull.updated_at).toLocaleString()}
             >
+              {relative(pull.updated_at)}
+            </time>
           </div>
         </div>
         <div class="row-actions">
@@ -227,14 +250,14 @@
   </ul>
 {:else if !notice.state.error}
   <div class="empty-state">
-    {#if !installed}No repositories are installed yet.<br /><a class="button" href="/repositories"
-        >Connect repositories</a
-      >
+    {#if !installed}No repositories are installed yet.<br /><a class="button" href="/repositories">
+        Connect repositories
+      </a>
     {:else if !inbox.pulls.length}No open pull requests.
       <p class="helper">New pull requests will appear here automatically.</p>
-    {:else}No pull requests match your filters.<br /><button class="button" onclick={clearFilters}
-        >Clear filters</button
-      >{/if}
+    {:else}No pull requests match your filters.<br /><button class="button" onclick={clearFilters}>
+        Clear filters
+      </button>{/if}
   </div>
 {/if}
 

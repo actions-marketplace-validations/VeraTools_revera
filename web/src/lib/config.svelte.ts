@@ -1,6 +1,11 @@
-import { parseDocument, isMap, isSeq } from 'yaml';
+import { parseDocument, isMap, isScalar, isSeq } from 'yaml';
+import type { Pair } from 'yaml';
 
 export type ConfigPath = (string | number)[];
+const nativeOrigins: Record<string, string> = {
+  anthropic: 'https://api.anthropic.com',
+  gemini: 'https://generativelanguage.googleapis.com',
+};
 export const triggers = [
   { value: 'mention', label: 'Mention' },
   { value: 'auto', label: 'Auto' },
@@ -21,22 +26,84 @@ export const protocols = [
 ];
 export const efforts = ['none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'];
 export const backends = [
-  { value: 'local', label: 'Local (on-device)' },
+  { value: 'blink-code', label: 'Blink Code (on-device, int8)' },
+  { value: 'local', label: 'Potion Code (on-device)' },
   { value: 'api', label: 'API endpoint' },
 ];
+// The server rejects these vera.embedding fields unless vera.backend is api.
+const apiEmbeddingTuning = ['max_concurrent_requests', 'max_in_flight_inputs', 'timeout_secs'];
 
 export class ConfigDocument {
   private document = parseDocument('');
   private revision = $state(0);
+  // API-only embedding tuning set aside while an on-device backend is selected,
+  // so switching back to the API before reloading keeps it.
+  private stashedTuning: Pair[] = [];
+  // Validator routes set aside while the validator inherits the investigator, by preset.
+  private stashedValidators = new Map<string, Pair>();
   yaml = $state('');
   errors = $state<string[]>([]);
+  // The model preset being edited; empty edits `models`. Every `models` path
+  // below refers to that preset's block.
+  preset = $state('');
   constructor(yaml: string) {
     this.replace(yaml);
   }
   replace(yaml: string) {
     this.document = parseDocument(yaml);
+    this.stashedTuning = [];
+    this.stashedValidators.clear();
     this.yaml = yaml;
     this.errors = this.document.errors.map((error) => error.message);
+    if (!this.presets().includes(this.preset)) this.preset = '';
+    this.revision++;
+  }
+  private at(path: ConfigPath): ConfigPath {
+    return path[0] === 'models' && this.preset
+      ? ['model_presets', this.preset, ...path.slice(1)]
+      : path;
+  }
+  private getIn(path: ConfigPath) {
+    return this.document.getIn(this.at(path));
+  }
+  private hasIn(path: ConfigPath) {
+    return this.document.hasIn(this.at(path));
+  }
+  private setIn(path: ConfigPath, value: unknown) {
+    this.document.setIn(this.at(path), value);
+  }
+  private deleteIn(path: ConfigPath) {
+    this.document.deleteIn(this.at(path));
+  }
+  presets(): string[] {
+    this.revision;
+    const node = this.document.getIn(['model_presets']);
+    return isMap(node)
+      ? node.items.map((pair) => String(isScalar(pair.key) ? pair.key.value : pair.key))
+      : [];
+  }
+  selectPreset(name: string) {
+    this.preset = name;
+  }
+  // A new preset starts as a copy of the models being edited.
+  addPreset(name: string) {
+    if (this.errors.length || this.presets().includes(name)) return;
+    const models = this.getIn(['models']);
+    this.document.setIn(
+      ['model_presets', name],
+      isMap(models) ? models.clone() : this.document.createNode({}),
+    );
+    this.yaml = this.document.toString();
+    this.revision++;
+    this.selectPreset(name);
+  }
+  removePreset(name: string) {
+    if (this.errors.length) return;
+    this.document.deleteIn(['model_presets', name]);
+    this.stashedValidators.delete(name);
+    if (!this.presets().length) this.document.deleteIn(['model_presets']);
+    if (this.preset === name) this.selectPreset('');
+    this.yaml = this.document.toString();
     this.revision++;
   }
   get(path: ConfigPath, fallback: string): string;
@@ -45,12 +112,12 @@ export class ConfigDocument {
   get<T>(path: ConfigPath, fallback: T): T;
   get<T>(path: ConfigPath, fallback: T): T {
     this.revision;
-    let value = this.document.getIn(path);
+    let value = this.getIn(path);
     if (
       value === undefined &&
       path[0] === 'models' &&
       ['validator', 'fixer', 'fix_verifier'].includes(String(path[1])) &&
-      !this.document.hasIn(['models', path[1]])
+      !this.hasIn(['models', path[1]])
     )
       value = this.get(['models', this.inheritedRole(String(path[1])), ...path.slice(2)], fallback);
     if (value && typeof value === 'object' && 'toJSON' in value)
@@ -59,7 +126,7 @@ export class ConfigDocument {
   }
   has(path: ConfigPath) {
     this.revision;
-    return this.document.hasIn(path);
+    return this.hasIn(path);
   }
   private inheritedRole(role: string) {
     return role === 'fix_verifier' ? 'validator' : 'investigator';
@@ -68,8 +135,8 @@ export class ConfigDocument {
     if (this.errors.length || this.has(['models', role])) return;
     let inherited = this.inheritedRole(role);
     if (inherited === 'validator' && !this.has(['models', inherited])) inherited = 'investigator';
-    const route = this.document.getIn(['models', inherited]);
-    this.document.setIn(
+    const route = this.getIn(['models', inherited]);
+    this.setIn(
       ['models', role],
       isMap(route)
         ? route.clone()
@@ -88,9 +155,9 @@ export class ConfigDocument {
     if (
       path[0] === 'models' &&
       ['investigator', 'validator'].includes(String(path[1])) &&
-      !this.document.hasIn(['models', 'investigator'])
+      !this.hasIn(['models', 'investigator'])
     ) {
-      this.document.setIn(
+      this.setIn(
         ['models', 'investigator'],
         this.document.createNode({
           protocol: 'openai-chat',
@@ -100,52 +167,124 @@ export class ConfigDocument {
         }),
       );
     }
-    if (
-      path[0] === 'models' &&
-      path[1] === 'validator' &&
-      !this.document.hasIn(['models', 'validator'])
-    ) {
-      const investigator = this.document.getIn(['models', 'investigator']);
-      this.document.setIn(
+    if (path[0] === 'models' && path[1] === 'validator' && !this.hasIn(['models', 'validator'])) {
+      const investigator = this.getIn(['models', 'investigator']);
+      this.setIn(
         ['models', 'validator'],
         isMap(investigator) ? investigator.clone() : this.document.createNode({}),
       );
     }
     // New collections must be YAML nodes so subsequent nested form edits work.
     // Leave scalar updates as values to preserve their existing comments.
-    this.document.setIn(
+    this.setIn(
       path,
       value !== null && typeof value === 'object' ? this.document.createNode(value) : value,
     );
     if (path[0] === 'models' && ['investigator', 'validator'].includes(String(path[1]))) {
-      const investigator = this.document.getIn(['models', 'investigator']);
-      const validator = this.document.getIn(['models', 'validator']);
+      const investigator = this.getIn(['models', 'investigator']);
+      const validator = this.getIn(['models', 'validator']);
       if (
         isMap(investigator) &&
         isMap(validator) &&
         JSON.stringify(investigator.toJSON()) === JSON.stringify(validator.toJSON())
       ) {
-        this.document.deleteIn(['models', 'validator']);
+        this.deleteIn(['models', 'validator']);
       }
     }
     this.yaml = this.document.toString();
     this.revision++;
   }
+  // Mirrors the providers: an absent base_url uses the protocol's native host
+  // (src/provider/{anthropic,gemini}.rs); a present one, even empty, is used as is.
+  routeOrigin(route: ConfigPath) {
+    return this.origin(
+      this.get<unknown>([...route, 'base_url'], undefined),
+      this.get([...route, 'protocol'], ''),
+    );
+  }
+  private origin(url: unknown, protocol: string) {
+    if (url === undefined) return nativeOrigins[protocol] || '';
+    try {
+      return new URL(String(url).trim()).origin;
+    } catch {
+      return '';
+    }
+  }
+  // A route moved to another origin must not keep sending a key that another route
+  // uses for a different host. Edits that keep the origin never change the key.
+  isolateRouteKey(path: ConfigPath, originBefore: string) {
+    if (this.errors.length) return false;
+    const origin = this.routeOrigin(path);
+    if (!origin || origin === originBefore) return false;
+    const key = this.get([...path, 'api_key_env'], '');
+    if (!key) return false;
+    const edited = this.at(path).join('/');
+    // Keys other model routes send to a different host. Routes are found by shape, so
+    // strategy routes and fallbacks count too.
+    const taken = new Set<unknown>();
+    const visit = (value: unknown, at: string) => {
+      if (!value || typeof value !== 'object') return;
+      const route = value as Record<string, unknown>;
+      if (
+        route.api_key_env &&
+        at !== edited &&
+        this.origin(route.base_url ?? undefined, String(route.protocol ?? '')) !== origin
+      )
+        taken.add(route.api_key_env);
+      for (const [name, child] of Object.entries(route)) visit(child, `${at}/${name}`);
+    };
+    const root = this.document.toJS() as Record<string, unknown>;
+    visit(root.models, 'models');
+    visit(root.model_presets, 'model_presets');
+    if (!taken.has(key)) return false;
+    const own = ['REVERA', this.preset, ...path.slice(1)]
+      .filter((part) => part !== '')
+      .join('_')
+      .replaceAll('-', '_')
+      .toUpperCase();
+    let name = `${own}_API_KEY`;
+    for (let n = 2; taken.has(name); n++) name = `${own}_${n}_API_KEY`;
+    this.set([...path, 'api_key_env'], name);
+    return true;
+  }
   remove(path: ConfigPath) {
     if (this.errors.length) return;
-    this.document.deleteIn(path);
+    this.deleteIn(path);
     this.yaml = this.document.toString();
     this.revision++;
+  }
+  // Turning the separate validator off and on again must not lose its route.
+  setSeparateValidator(enabled: boolean) {
+    if (this.errors.length) return;
+    const path = ['models', 'validator'];
+    const models = this.getIn(['models']);
+    const stashed = this.stashedValidators.get(this.preset);
+    if (!isMap(models)) return;
+    if (!enabled) {
+      // Keep the whole pair, so comments on the key survive too.
+      // Keys added by this editor are plain strings, parsed ones are scalar nodes.
+      const pair = models.items.find(
+        (p) => (isScalar(p.key) ? p.key.value : (p.key as unknown)) === 'validator',
+      );
+      if (!pair) return;
+      this.stashedValidators.set(this.preset, pair);
+      this.remove(path);
+    } else if (stashed && !this.has(path)) {
+      models.items.push(stashed);
+      this.stashedValidators.delete(this.preset);
+      this.yaml = this.document.toString();
+      this.revision++;
+    }
   }
   private fallbackList(role: string) {
     if (this.errors.length) return;
     const path = ['models', role, 'fallback'];
     if (role === 'validator' && !this.has(['models', role])) {
-      const route = this.document.getIn(['models', 'investigator']);
-      if (isMap(route)) this.document.setIn(['models', role], route.clone());
+      const route = this.getIn(['models', 'investigator']);
+      if (isMap(route)) this.setIn(['models', role], route.clone());
     }
     if (!this.has(path)) this.set(path, []);
-    const node = this.document.getIn(path);
+    const node = this.getIn(path);
     return isSeq(node) ? node : undefined;
   }
   addFallback(role: string) {
@@ -170,11 +309,46 @@ export class ConfigDocument {
       [routes.items[index], routes.items[target]] = [routes.items[target], routes.items[index]];
     } else {
       routes.items.splice(index, 1);
-      if (!routes.items.length) this.document.deleteIn(['models', role, 'fallback']);
+      if (!routes.items.length) this.deleteIn(['models', role, 'fallback']);
     }
     this.yaml = this.document.toString();
     this.revision++;
   }
+  setRetrievalEnabled(enabled: boolean) {
+    // Preserve the meaning of an existing block with an implicit backend.
+    if (enabled && !this.has(['vera'])) this.set(['vera', 'backend'], 'blink-code');
+    this.set(['vera', 'enabled'], enabled);
+    this.syncEmbeddingTuning();
+  }
+  setBackend(value: string) {
+    this.set(['vera', 'backend'], value);
+    this.syncEmbeddingTuning();
+  }
+  private syncEmbeddingTuning() {
+    if (this.errors.length || !this.has(['vera'])) return;
+    const name = (pair: Pair) => String(isScalar(pair.key) ? pair.key.value : pair.key);
+    const embedding = this.getIn(['vera', 'embedding']);
+    if (this.get(['vera', 'backend'], 'local') === 'api') {
+      if (!this.stashedTuning.length) return;
+      const target = isMap(embedding) ? embedding : this.document.createNode({});
+      for (const pair of this.stashedTuning) if (!target.has(name(pair))) target.items.push(pair);
+      if (target !== embedding) this.setIn(['vera', 'embedding'], target);
+      this.stashedTuning = [];
+    } else if (this.get(['vera', 'enabled'], true) && isMap(embedding)) {
+      // A disabled section is not validated, so tuning only moves when it would be rejected.
+      const tuning = embedding.items.filter((pair) => apiEmbeddingTuning.includes(name(pair)));
+      if (!tuning.length) return;
+      this.stashedTuning = [
+        ...this.stashedTuning.filter((old) => !tuning.some((pair) => name(pair) === name(old))),
+        ...tuning,
+      ];
+      embedding.items = embedding.items.filter((pair) => !tuning.includes(pair));
+      if (!embedding.items.length) this.deleteIn(['vera', 'embedding']);
+    } else return;
+    this.yaml = this.document.toString();
+    this.revision++;
+  }
+
   setRerankerEnabled(enabled: boolean, useEmbedding = false) {
     if (!enabled) {
       this.remove(['vera', 'reranker']);

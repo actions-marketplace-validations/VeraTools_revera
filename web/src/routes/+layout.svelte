@@ -23,8 +23,9 @@
     Check,
   } from '@lucide/svelte';
   import { api, errorMessage } from '#lib/api';
-  import { connectEvents } from '#lib/events';
+  import { connectEvents, live } from '#lib/events';
   import { theme, setTheme, type ThemeChoice } from '#lib/theme.svelte';
+  import { loadModelPresets } from '#lib/presets.svelte';
   import type { Session } from '#lib/types';
   import Notice from '#lib/components/Notice.svelte';
 
@@ -33,6 +34,8 @@
   let error = $state('');
   let appName = $state('Revera');
   let collapsed = $state(false);
+  let loadGeneration = 0;
+  const authenticated = $derived(!!session?.authenticated);
   onMount(() => {
     try {
       collapsed = localStorage.getItem('revera-sidebar') === 'collapsed';
@@ -69,42 +72,53 @@
     return href === '/' ? page.url.pathname === '/' : page.url.pathname.startsWith(href);
   }
   async function load() {
+    const current = ++loadGeneration;
     try {
-      session = await api.session();
+      const next = await api.session();
+      if (current !== loadGeneration) return;
+      session = next;
       error = '';
+      if (next.app_name) appName = next.app_name;
       const settingsRecovery =
-        page.url.pathname === '/settings' &&
-        session.authenticated &&
-        session.setup.stage === 'configure';
-      if (!isSetup && session.setup.stage !== 'done' && !settingsRecovery) await goto('/setup');
-      if (session.authenticated) appName = (await api.overview()).app.name;
+        page.url.pathname === '/settings' && next.authenticated && next.setup.stage === 'configure';
+      if (!isSetup && next.setup.stage !== 'done' && !settingsRecovery) {
+        await goto('/setup');
+        return;
+      }
     } catch (cause) {
-      error = errorMessage(cause);
+      if (current === loadGeneration) error = errorMessage(cause);
     }
   }
   async function logout() {
     try {
       await api.logout();
-      session = await api.session();
+      // Discard session loads that started before sign-out.
+      const current = ++loadGeneration;
+      const next = await api.session();
+      if (current === loadGeneration) session = next;
       await goto('/');
     } catch (cause) {
       error = errorMessage(cause);
     }
   }
-  afterNavigate(() => {
-    void load();
+  // Pages record filters with shallow goto; those keep the session and overview.
+  afterNavigate(({ type, shallow }) => {
+    if (type !== 'goto' || !shallow) void load();
   });
   $effect(() => {
-    if (session?.authenticated) return connectEvents();
+    if (!authenticated) return;
+    return connectEvents();
+  });
+  // Another tab can change the default or a repository's preset.
+  $effect(() => {
+    live.repos;
+    if (authenticated) void loadModelPresets();
   });
 </script>
 
-<svelte:head
-  ><title>Revera</title><meta
-    name="description"
-    content="Manage your Revera review server."
-  /></svelte:head
->
+<svelte:head>
+  <title>Revera</title><meta name="description" content="Manage your Revera review server." />
+</svelte:head>
 
 {#if isSetup}
   {@render children()}
@@ -123,45 +137,55 @@
     <a class="button primary" href="/auth/login">Sign in with GitHub <ArrowUpRight size={16} /></a>
   </main>
 {:else}
-  <div class="app-shell" class:collapsed>
+  <div class={['app-shell', { collapsed }]}>
     <aside class="sidebar" aria-label="Main navigation">
-      <a class="wordmark" href="/" aria-label={`${appName} overview`}
-        ><span class="brand-mark">R</span><span class="sidebar-label">{appName}</span></a
-      >
+      <a class="wordmark" href="/" aria-label={`${appName} overview`}>
+        <span class="brand-mark">R</span><span class="sidebar-label">{appName}</span>
+      </a>
       <div class="sidebar-section sidebar-label">Workspace</div>
       <nav>
         {#each nav as item}<a
             href={item.href}
-            class:active={isActive(item.href)}
+            class={{ active: isActive(item.href) }}
             aria-current={isActive(item.href) ? 'page' : undefined}
             title={item.name}
-            ><item.icon size={18} strokeWidth={1.7} /><span class="sidebar-label">{item.name}</span
-            ></a
-          >{/each}
+          >
+            <item.icon size={18} strokeWidth={1.7} /><span class="sidebar-label">{item.name}</span>
+          </a>{/each}
       </nav>
       <div class="sidebar-bottom">
         <button
           class="sidebar-collapse"
           onclick={toggleSidebar}
           aria-label={collapsed ? 'Expand navigation' : 'Collapse navigation'}
-          >{#if collapsed}<PanelLeftOpen size={17} />{:else}<PanelLeftClose size={17} /><span
-              class="sidebar-label">Collapse sidebar</span
-            >{/if}</button
         >
+          {#if collapsed}<PanelLeftOpen size={17} />{:else}<PanelLeftClose size={17} /><span
+              class="sidebar-label"
+            >
+              Collapse sidebar
+            </span>{/if}
+        </button>
         <DropdownMenu.Root>
-          <DropdownMenu.Trigger class="user-menu"
-            ><img src={session.user?.avatar_url} alt="" width="30" height="30" /><span
+          <DropdownMenu.Trigger
+            class="user-menu"
+            aria-label={collapsed
+              ? `${session.user?.login ? `${session.user.login}, Administrator` : 'Administrator'} · Account menu`
+              : undefined}
+            title={collapsed ? session.user?.login || 'Administrator' : undefined}
+          >
+            <img src={session.user?.avatar_url} alt="" width="30" height="30" /><span
               class="sidebar-label user-copy"
-              ><strong>{session.user?.login}</strong><span>Administrator</span></span
-            ><ChevronDown class="sidebar-label" size={14} /></DropdownMenu.Trigger
-          >
-          <DropdownMenu.Portal
-            ><DropdownMenu.Content class="menu" side="top" align="start" sideOffset={8}
-              ><DropdownMenu.Item class="menu-item" onSelect={() => void logout()}
-                ><LogOut size={15} />Sign out</DropdownMenu.Item
-              ></DropdownMenu.Content
-            ></DropdownMenu.Portal
-          >
+            >
+              <strong>{session.user?.login}</strong><span>Administrator</span>
+            </span><ChevronDown class="sidebar-label" size={14} />
+          </DropdownMenu.Trigger>
+          <DropdownMenu.Portal>
+            <DropdownMenu.Content class="menu" side="top" align="start" sideOffset={8}>
+              <DropdownMenu.Item class="menu-item" onSelect={() => void logout()}>
+                <LogOut size={15} />Sign out
+              </DropdownMenu.Item>
+            </DropdownMenu.Content>
+          </DropdownMenu.Portal>
         </DropdownMenu.Root>
       </div>
     </aside>
@@ -192,9 +216,15 @@
               </DropdownMenu.Content>
             </DropdownMenu.Portal>
           </DropdownMenu.Root>
-          <a href="https://github.com/VeraTools/revera" target="_blank" rel="noreferrer"
-            >Revera on GitHub <ArrowUpRight size={13} /></a
+          <a
+            href={`https://github.com/VeraTools/revera/releases/tag/v${session.version}`}
+            target="_blank"
+            rel="noreferrer"
+            title="Release notes"
           >
+            Revera {session.version}
+            <ArrowUpRight size={13} />
+          </a>
         </div>
       </header>
       <main class="main-content">

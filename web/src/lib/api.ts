@@ -7,6 +7,7 @@ import type {
   PullRequest,
   Settings,
   ServerSettings,
+  ServerSettingsUpdate,
   Role,
   TestResult,
   Trigger,
@@ -27,6 +28,7 @@ import type {
   PullInbox,
   PullDetail,
   Playbook,
+  ModelPresets,
 } from './types';
 import type { GuidancePreview, RepoGuidanceSettings } from './types';
 
@@ -43,7 +45,7 @@ export class ApiError extends Error {
 }
 
 async function request<T>(path: string, method = 'GET', body?: unknown): Promise<T> {
-  if (mockMode) {
+  if (import.meta.env.VITE_MOCK === '1') {
     const { mockRequest } = await import('./mock');
     const payload = body === undefined ? undefined : JSON.parse(JSON.stringify(body));
     return mockRequest(path, method, payload) as Promise<T>;
@@ -59,7 +61,13 @@ async function request<T>(path: string, method = 'GET', body?: unknown): Promise
   });
   if (!response.ok) {
     const data = await response.json().catch(() => ({ error: response.statusText }));
-    throw new ApiError(data.error || `Request failed (${response.status})`, response.status);
+    const fallback =
+      response.status === 401
+        ? 'Your session has expired. Sign in again to continue.'
+        : response.status === 403
+          ? 'Request was forbidden. Reload the page and try again.'
+          : `Request failed (${response.status})`;
+    throw new ApiError(data.error || fallback, response.status);
   }
   if (response.status === 204) return undefined as T;
   if (response.headers.get('content-type')?.startsWith('text/'))
@@ -87,8 +95,8 @@ export const api = {
     ),
   overview: () => request<Overview>('/api/overview'),
   // Public metadata reads and private reviews never use an installed publication path.
-  externalReview: (url: string, mode: ReviewMode) =>
-    request<{ id: string }>('/api/external/reviews', 'POST', { url, mode }),
+  externalReview: (url: string, mode: ReviewMode, preset: string | null = null) =>
+    request<{ id: string }>('/api/external/reviews', 'POST', { url, mode, preset }),
   externalDiscover: () =>
     request<{ prs: ExternalPR[]; incomplete: boolean }>('/api/external/discover'),
   externalTracking: () => request<{ tracked: TrackedPR[] }>('/api/external/tracking'),
@@ -110,8 +118,8 @@ export const api = {
   job: (id: string, diagnostics = false) =>
     request<JobDetail>(`/api/jobs/${encodeURIComponent(id)}${diagnostics ? '?diagnostics=1' : ''}`),
   log: (id: string) => request<string>(`/api/jobs/${encodeURIComponent(id)}/log`),
-  rerun: (id: string, mode: ReviewMode | null = null) =>
-    request<{ id: string }>(`/api/jobs/${encodeURIComponent(id)}/rerun`, 'POST', { mode }),
+  rerun: (id: string, mode: ReviewMode | null = null, preset: string | null = null) =>
+    request<{ id: string }>(`/api/jobs/${encodeURIComponent(id)}/rerun`, 'POST', { mode, preset }),
   cancel: (id: string) => request<void>(`/api/jobs/${encodeURIComponent(id)}/cancel`, 'POST'),
   repos: () => request<Repository[]>('/api/repos'),
   // Connected accounts.
@@ -124,25 +132,36 @@ export const api = {
     ),
   bulkRepoSettings: (
     repos: string[],
-    settings: { trigger?: Trigger | null; mode?: ReviewMode | null },
+    settings: { trigger?: Trigger | null; mode?: ReviewMode | null; preset?: string | null },
   ) => request<{ ok: boolean; updated: number }>('/api/repos', 'PATCH', { repos, ...settings }),
   repoSettings: (
     repo: string,
-    settings: { trigger?: Trigger | null; mode?: ReviewMode | null } & RepoGuidanceSettings,
+    settings: {
+      trigger?: Trigger | null;
+      mode?: ReviewMode | null;
+      preset?: string | null;
+    } & RepoGuidanceSettings,
   ) => request<void>(`/api/repos/${repoPath(repo)}`, 'PATCH', settings),
   index: (repo: string) => request<void>(`/api/repos/${repoPath(repo)}/index`, 'POST'),
   // Installed pull-request inbox and conversation.
   pulls,
   pull: (owner: string, repo: string, number: number) =>
     request<PullDetail>(`/api/repos/${repoPath(`${owner}/${repo}`)}/pulls/${number}`),
-  review: (repo: string, number: number, mode: ReviewMode | null = null) =>
+  review: (
+    repo: string,
+    number: number,
+    mode: ReviewMode | null = null,
+    preset: string | null = null,
+  ) =>
     request<{ id: string }>(`/api/repos/${repoPath(repo)}/pulls/${number}/review`, 'POST', {
       mode,
+      preset,
     }),
   settings: () => request<Settings>('/api/settings'),
   serverSettings: () => request<ServerSettings>('/api/settings/server'),
   saveConfig: (yaml: string) => request<void>('/api/settings/config', 'PUT', { yaml }),
-  saveServer: (server: ServerSettings) => request<void>('/api/settings/server', 'PUT', server),
+  saveServer: (server: ServerSettingsUpdate) =>
+    request<void>('/api/settings/server', 'PUT', server),
   playbook: () => request<Playbook>('/api/playbook'),
   savePlaybookReviewer: (content: string) =>
     request<Playbook>('/api/playbook/reviewer', 'PUT', { content }),
@@ -155,9 +174,11 @@ export const api = {
     request<void>(`/api/secrets/${encodeURIComponent(name)}`, 'PUT', { value }),
   deleteSecret: (name: string) =>
     request<void>(`/api/secrets/${encodeURIComponent(name)}`, 'DELETE'),
-  test: (role: Role, fallback?: number) =>
-    request<TestResult>('/api/settings/test', 'POST', { role, fallback }),
-  models: (role: Role) => request<{ models: string[] }>('/api/settings/models', 'POST', { role }),
+  test: (role: Role, fallback?: number, preset?: string) =>
+    request<TestResult>('/api/settings/test', 'POST', { role, fallback, preset }),
+  models: (role: Role, preset?: string) =>
+    request<{ models: string[] }>('/api/settings/models', 'POST', { role, preset }),
+  modelPresets: () => request<ModelPresets>('/api/model-presets'),
   // Fix requests and server-owned policy.
   fixes: (filters: Record<string, string> = {}) =>
     request<{ fixes: FixSummary[] }>(`/api/fixes?${new URLSearchParams(filters)}`),
@@ -171,7 +192,13 @@ export const api = {
   fixAction: (
     id: string,
     action: FixAction,
-    body?: { once?: boolean; delivery?: FixDelivery; note?: string },
+    body?: {
+      once?: boolean;
+      delivery?: FixDelivery;
+      note?: string;
+      attempt?: number;
+      patch_sha256?: string;
+    },
   ) => request<{ fix: FixRecord }>(`/api/fixes/${encodeURIComponent(id)}/${action}`, 'POST', body),
   fixArtifact: (id: string, artifact: 'patch.diff' | 'instructions.md') =>
     request<string>(`/api/fixes/${encodeURIComponent(id)}/${artifact}`),

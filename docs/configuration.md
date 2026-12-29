@@ -15,39 +15,8 @@ in `settings.json`, not YAML review settings.
 
 Setup guides: [GitHub App](server.md), [Action](action.md), [local CLI](cli.md).
 
-## Reviewer playbook
-
-Every review embeds `playbook/reviewer.md` and twelve defect-class skills:
-`logic`, `contracts`, `state`, `errors`, `concurrency`, `security`, `filesystem`,
-`subprocess`, `resources`, `config`, `tests` and `docs`. This playbook is separate
-from repository guidance, which remains off by default.
-
-Use `revera review --playbook-dir <DIR>` to load trusted operator overrides.
-The directory may contain `reviewer.md` and `skills/<name>.md`. A built-in name
-replaces that class; a new name adds one. In event mode the directory must be
-outside the checkout after resolving both paths, including for `--private`
-reviews. Operator-chosen symlinks in the root path are allowed. Private reviews
-may use operator playbooks even though repository guidance is disabled.
-
-Each skill has front matter followed by Markdown:
-
-```markdown
----
-name: logic
-description: Local logic and boundary checks.
-enabled: true
----
-Check concrete inputs at each changed boundary.
-```
-
-`name` must equal the file stem and match `[a-z0-9][a-z0-9-]{0,39}`.
-`description` is required, one line, at most 300 characters. `enabled` defaults
-to `true`; `false` disables a class. Unknown front matter keys are errors.
-Limits are 16 KiB for the reviewer, 8 KiB per skill, 64 KiB of effective
-enabled content and 24 skills including disabled entries. Symlinks inside the directory,
-non-regular files, invalid UTF-8 and unexpected entries are rejected; hidden
-non-Markdown temporary files are ignored. Effective content changes invalidate
-the review fingerprint but keep the Vera index warm.
+**YAML keys:** [`models`](#models) · [`model_presets`](#model_presets) · [`review`](#review) · [`budget`](#budget) · [`vera`](#vera) · [`web_search`](#web_search) · [`github`](#github) · [`profiles`](#profiles)
+**Playbook, trust & interfaces:** [Reviewer playbook](#reviewer-playbook) · [Event mode trust](#event-mode-trust) · [Command line](#command-line) · [Action inputs](#action-inputs)
 
 The smallest valid file is one investigator route:
 
@@ -142,9 +111,13 @@ Protocol wire formats:
 | protocol | request | reasoning |
 |---|---|---|
 | `openai-chat` | `POST {base_url}/chat/completions` | `reasoning_effort` or `reasoning: {effort}` |
-| `openai-responses` | `POST {base_url}/responses` | `reasoning.effort`; encrypted reasoning items echoed back |
+| `openai-responses` | `POST {base_url}/responses` | `reasoning.effort`; encrypted reasoning items echoed back (omitted on retry if rejected as undecryptable) |
 | `anthropic` | `POST {base_url}/v1/messages` (default `https://api.anthropic.com`) | `thinking: {type: adaptive}` + `output_config.effort` by default; `thinking.budget_tokens` for explicit budgets or models without adaptive thinking |
 | `gemini` | `POST {base_url}/v1beta/models/{model}:generateContent` | `thinkingConfig` |
+
+With `openai-responses`, GPT-5 and later, and any model on an OpenAI host, get the system prompt as a `developer`
+message at the start of `input`, so it can be cached. Other models get it as `instructions`,
+because some servers reject or ignore the `developer` role.
 
 All HTTP protocols share one transport: retries with `Retry-After`, the run
 request budget, the run deadline and the ledger. Routes can mix protocols.
@@ -168,10 +141,12 @@ models:
 ```
 
 Revera tries the next available route after the current route exhausts its
-retries and request adjustments. Fallback applies to HTTP 429, 5xx, 401, 403
-and 404; timeouts, connection and transport errors; and empty or malformed
-provider responses. Other HTTP errors, exhausted budgets or deadlines,
-cancellation and agent submission failures do not trigger fallback.
+retries and request adjustments. Fallback applies to HTTP 429, 5xx, 401, 402,
+403 and 404; HTTP 400 responses wrapping upstream 401, 402, 403, 404 or 429
+errors or quota/usage-policy rejections; timeouts, connection and transport
+errors; and empty or malformed provider responses. Other HTTP errors, exhausted
+budgets or deadlines, cancellation and agent submission failures do not trigger
+fallback.
 
 A missing or empty key makes that route unavailable. The primary key may
 be missing if an alternative has a key. `revera doctor` lists key presence
@@ -199,6 +174,45 @@ alone does not invalidate a completed review. Where providers report them,
 cached-prompt and cache-write token usage is recorded in the run ledger,
 both per route and in the totals.
 
+When several findings are in the same file, one validator starts first and the
+others wait for its first reply, for up to 20 seconds, so they can read the
+file's diff from the prompt cache. Findings in
+other files go ahead meanwhile. Small diffs skip this wait, and so do
+validators with `cache: false` on every route.
+
+## `model_presets`
+
+Save more than one set of models and choose between them per review. A common
+setup keeps an inexpensive set in `models` and a stronger one for important
+pull requests:
+
+```yaml
+models:
+  investigator: { protocol: openai-responses, base_url: https://api.openai.com/v1, api_key_env: OPENAI_API_KEY, model: your-everyday-model }
+model_presets:
+  strong:
+    investigator: { protocol: anthropic, api_key_env: ANTHROPIC_API_KEY, model: your-stronger-model }
+```
+
+Each entry has the same fields as `models` and replaces the whole block,
+including the validator, fallbacks and fix models. Nothing is merged from `models`. Presets change
+only the models; combine them freely with [profiles](#profiles).
+
+- **CLI:** `revera review --model-preset strong`. `revera doctor --model-preset strong` checks it.
+- **Action:** the `model-preset` input.
+- **GitHub App:** comment `@<app-slug> strong`, pick it in the dashboard, or make it the
+  default for reviews. See [model presets in the App](server.md#model-presets).
+
+`primary` always means the `models` block. Names use 1 to 32 lowercase letters, digits and
+hyphens, and cannot be a word that is already a command: `primary`, `review`, `quick`,
+`standard`, `deep`, `fix`, `help`, `all`, `status` or `cancel`.
+
+A review needs only the keys of the selected models. The App checks every preset's keys when you
+save the configuration. As elsewhere, every `${VAR}` in the file must be set, including those in
+presets you don't use. Reviewing the same commit
+with a preset that uses different models or settings runs a new review. Presets that differ only
+in API keys or header values count as the same review; use `--force` to run it again.
+
 ## `review`
 
 | key | default | notes |
@@ -212,7 +226,7 @@ both per route and in the totals.
 | `publish_uncertain` | `false` | list `uncertain` verdicts in the summary as unconfirmed |
 | `concurrency` | `4` | concurrent lanes / validations |
 | `max_tool_output_bytes` | `12000` | truncation cap on each tool result |
-| `max_diff_bytes` | `200000` | cumulative diff budget; files that do not fit are omitted with a note and mark the review `partial` |
+| `max_diff_bytes` | `200000` | cumulative diff budget; files that do not fit are omitted with a note and mark the review `partial`. Lockfiles and generated files have the lowest priority, then deleted files. A validator whose file has a larger diff than this gets only the hunks around the cited lines |
 | `guidance` | `off` | `off` · `review` · `agents` · `skills`; see below |
 | `guidance_max_bytes` | `16384` | cap on repository guidance text |
 | `notes` | `""` | operator review focus/instructions; at most 8000 characters |
@@ -246,11 +260,13 @@ accept as review policy.
 ## `budget`
 
 Hard limits. Breaching one ends the affected stage and marks the run
-`partial` with the reason in the summary.
+`partial` with the reason in the summary. If every model call made by then had
+failed, the run is `failed` instead.
 
 | key | default | notes |
 |---|---|---|
-| `agent_max_tool_calls` | `50` | per agent (investigator, validator, scout, worker) |
+| `agent_max_tool_calls` | `50` | per agent (investigator, recheck, scout, worker) |
+| `validator_max_tool_calls` | `12` | per validator, and never more than `agent_max_tool_calls`; a validator that runs out without decisive evidence reports `uncertain` |
 | `agent_max_seconds` | `900` | per agent wall clock |
 | `run_max_requests` | `300` | model-provider HTTP attempts across the whole run, retries included; web evidence has separate shared limits |
 | `run_max_seconds` | `1800` | run deadline; provider calls, tools and Vera subprocesses are bounded by the remaining time, with a reserve for validation and the report |
@@ -258,7 +274,7 @@ Hard limits. Breaching one ends the affected stage and marks the run
 
 The defaults allow longer investigations, including on larger repositories.
 Earlier evaluations used smaller budgets; their timeouts do not describe the
-current defaults. See the [large-repository results](evaluation.md#e3-current-engine-end-to-end)
+current defaults. See the [large-repository results](evaluation.md#e3-v04-engine-end-to-end)
 before tuning a budget; more time does not guarantee completion.
 In the App, **Settings → Budgets** previews the Quick and Deep limits produced
 by these values. Custom profiles are labelled instead of showing built-in limits.
@@ -273,7 +289,7 @@ key or index is needed. Present: enabled unless `enabled: false`.
 | `enabled` | `true` when the block is present | |
 | `executable` | `vera` | binary name or path |
 | `version` | — | expected Vera version; mismatch is reported by `doctor` |
-| `backend` | `local` | `local` (on-device embeddings) or `api` |
+| `backend` | `local` | `local` (Potion Code), `blink-code` (on-device int8, Vera 2.6+), or `api`. The dashboard selects Blink Code for new retrieval configurations. Switching models rebuilds the index. |
 | `embedding` | — | `api` backend: `{base_url, model, api_key_env, max_concurrent_requests?, max_in_flight_inputs?, timeout_secs?}` |
 | `reranker` | — | optional `{base_url, model, api_key_env, protocol?, endpoint_path?, return_documents?, candidates?, max_doc_chars?}` |
 | `exclude` | `[]` | glob patterns excluded from indexing and lexical tools |
@@ -300,7 +316,9 @@ embedding request discards the whole index, and the next run starts over.
 
 Revera runs Vera with its own `VERA_HOME` (`vera.home`, else
 `$REVERA_VERA_HOME`, else `$XDG_CACHE_HOME/revera/vera-home`, else
-`~/.cache/revera/vera-home`), strips ambient
+`~/.cache/revera/vera-home`). Configs loaded from a PR's base commit cannot
+override the Vera home. Private reviews and App jobs also ignore `vera.home`,
+and App jobs use a separate home per repository. Revera strips ambient
 `VERA_*`/`EMBEDDING_MODEL_*`/`RERANKER_MODEL_*` variables from the child,
 and applies the reranker with `vera config set retrieval.*`; with no
 reranker configured, reranking is explicitly disabled. The report's
@@ -312,6 +330,16 @@ keyword-only or unreranked results, for example
 Credential-bearing paths (`.env*`, `*.pem`, `*.key`, `*.p12`, `*.pfx`, …)
 are always excluded from indexing, lexical tools, `read_file` and the diff
 shown to models; excluded changed files are listed as coverage gaps.
+
+On-device option (no embedding endpoint or API key needed; `local` is the YAML
+default for Potion Code):
+
+```yaml
+vera:
+  backend: blink-code
+```
+
+Hosted API option (OpenAI-compatible embeddings plus optional reranker):
 
 ```yaml
 vera:
@@ -394,6 +422,42 @@ queries nor retrieved pages. Nonsecret settings affect the review fingerprint,
 never the Vera index. In the Action, merge the opt-in into the base config first;
 an optional key can be passed as `EXA_API_KEY: ${{ secrets.EXA_API_KEY }}`.
 
+## Reviewer playbook
+
+Every review embeds `playbook/reviewer.md` and twelve defect-class skills:
+`logic`, `contracts`, `state`, `errors`, `concurrency`, `security`, `filesystem`,
+`subprocess`, `resources`, `config`, `tests` and `docs`. This playbook is separate
+from repository guidance, which remains off by default.
+
+Use `revera review --playbook-dir <DIR>` to load trusted operator overrides.
+The directory may contain `reviewer.md` and `skills/<name>.md`. A built-in name
+replaces that class; a new name adds one. In event mode the directory must be
+outside the checkout after resolving both paths, including for `--private`
+reviews. Operator-chosen symlinks in the root path are allowed. Private reviews
+may use operator playbooks even though repository guidance is disabled.
+
+Each skill has front matter followed by Markdown:
+
+```markdown
+---
+name: logic
+description: Local logic and boundary checks.
+enabled: true
+---
+Check concrete inputs at each changed boundary.
+```
+
+`name` must equal the file stem, match `[a-z0-9][a-z0-9-]{0,39}`, and must not
+be one of the reserved focus/category names (`general`, `other`, `data`,
+`cross-file`).
+`description` is required, one line, at most 300 characters. `enabled` defaults
+to `true`; `false` disables a class. Unknown front matter keys are errors.
+Limits are 16 KiB for the reviewer, 8 KiB per skill, 64 KiB of effective
+enabled content and 24 skills including disabled entries. Symlinks inside the directory,
+non-regular files, invalid UTF-8 and unexpected entries are rejected; hidden
+non-Markdown temporary files are ignored. Effective content changes invalidate
+the review fingerprint but keep the Vera index warm.
+
 ## Event mode trust
 
 With `--event` (the Action), a `--config` path inside the checkout is read
@@ -413,8 +477,10 @@ the App's [Review PR URL dialog](server.md#external-public-pr-reviews) for that.
 Index runs (`revera index`, and the Action on push, schedule or manual
 events) read the config from the checked-out commit: they have no pull
 request, so the code being indexed is already on a branch the repository's
-writers control. They apply the same credential-name and endpoint checks
-before resolving any key, and never review or publish. `pull_request_target`
+writers control. They validate credential names before resolving any key and
+never review or publish. App and CI indexing use event-mode endpoint and
+executable checks. Standalone indexing follows local review rules, including
+support for HTTP endpoints on a trusted network. `pull_request_target`
 runs restore the base branch's index but never save one, because their
 cache scope is the base branch's and their tree is the PR head.
 
@@ -478,7 +544,7 @@ rather than the panel default of 30. Explicit panel limits always win.
 | `review.max_diff_bytes` | Unchanged | At least `400000`, keeping a higher configured value |
 | `review.max_findings` | Unchanged | At least `20`, keeping a higher configured value |
 
-With the default budget, quick allows 25 tool calls, 450 seconds per agent
+Neither profile changes `budget.validator_max_tool_calls`. With the default budget, quick allows 25 tool calls, 450 seconds per agent
 and 900 seconds per run, with the request limit unchanged at 300. Deep allows
 50 tool calls, 900 seconds per agent, 3000 seconds per run and 900 requests.
 The 3000-second deep limit leaves room before server jobs stop at 55 minutes.
@@ -503,11 +569,12 @@ the built-in deep profile still turns an effective baseline into a panel.
 The [CLI guide](cli.md) covers installation and the first local review.
 
 ```sh
-revera review --repo <path> --base <rev> [--head <rev>] [--config <file>] [--profile <name>] [--strategy <s>] [--publish dry-run|comment] [--out <report.json>] [--force]
+revera review --repo <path> --base <rev> [--head <rev>] [--config <file>] [--profile <name>] [--model-preset <name>] [--guidance off|review|agents|skills] [--notes-file <file>] [--playbook-dir <dir>] [--strategy <s>] [--publish dry-run|comment] [--out <report.json>] [--force]
 revera review --event "$GITHUB_EVENT_PATH" [--config <file>] --publish comment
-revera doctor [--config <file>] [--profile <name>] [--strategy <s>] [--publish dry-run|comment]
+revera serve --public-url <https-url> [--data-dir <dir>] [--config <file>] [--listen <addr>] [--concurrency <n>] [--reconcile-minutes <m>]
+revera doctor [--config <file>] [--profile <name>] [--model-preset <name>] [--strategy <s>] [--publish dry-run|comment]
 revera index [--repo <path>] [--config <file>] [--profile <name>]
-revera cache-key [--config <file>] [--profile <name>]
+revera cache-key [--repo <path>] [--config <file>] [--profile <name>] [--event <file>]
 revera cache-info [--repo <path>]
 ```
 
@@ -516,27 +583,5 @@ and effective configuration was `complete`.
 
 ## Action inputs
 
-See the [Action guide](action.md) for workflow setup, outputs, fork handling
-and version pinning.
-
-| input | default | notes |
-|---|---|---|
-| `config` | `revera.yaml` | |
-| `profile` | — | |
-| `strategy` | — | |
-| `publish` | `comment` | `dry-run` to only print the plan |
-| `fail-on` | `failed` | `failed` · `partial` · `never` |
-| `revera-version` | pinned to the Action release | Revera binary to install |
-| `vera-version` | `2.4.1` | Vera binary to install (skipped when Vera is disabled) |
-| `github-token` | `${{ github.token }}` | |
-| `cache` | `true` | cache the `.vera` index between runs |
-
-Outputs: `status` (`complete` / `partial` / `failed`), `findings` (accepted
-count), `report-path`.
-
-The event decides what the Action does: `pull_request` and
-`pull_request_target` run a review; `push`, `schedule` and
-`workflow_dispatch` only build or refresh the Vera index and cache it (see
-[Warm index for new pull requests](#warm-index-for-new-pull-requests));
-other events fail. Index runs report `complete` or `failed`, with no
-findings and no report.
+See the [Action guide](action.md#inputs) for the canonical table of inputs,
+outputs, event triggers, fork handling, and version pinning.

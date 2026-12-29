@@ -90,6 +90,7 @@ pub fn glob_set<S: AsRef<str>>(globs: &[S]) -> globset::GlobSet {
         let g = g.as_ref();
         match globset::GlobBuilder::new(g)
             .literal_separator(false)
+            .case_insensitive(true)
             .build()
         {
             Ok(gl) => {
@@ -99,6 +100,19 @@ pub fn glob_set<S: AsRef<str>>(globs: &[S]) -> globset::GlobSet {
         }
     }
     b.build().unwrap_or_else(|_| globset::GlobSet::empty())
+}
+
+/// Shared, cached, case-insensitive, ancestor-aware sensitivity check covering
+/// `SENSITIVE_GLOBS` and internal Revera/Vera/Git directories.
+pub fn is_sensitive_path(path: &str) -> bool {
+    static SENSITIVE: std::sync::OnceLock<globset::GlobSet> = std::sync::OnceLock::new();
+    if ToolBox::is_internal_path(path) {
+        return true;
+    }
+    let set = SENSITIVE.get_or_init(|| glob_set(crate::config::SENSITIVE_GLOBS));
+    std::path::Path::new(path)
+        .ancestors()
+        .any(|p| !p.as_os_str().is_empty() && set.is_match(p))
 }
 
 fn obj_schema(props: Value, required: &[&str]) -> Value {
@@ -316,7 +330,10 @@ impl ToolBox {
 
     /// Whether the content policy hides `path` from every model surface.
     pub fn is_excluded(&self, path: &str) -> bool {
-        Self::is_internal_path(path) || self.excluded.is_match(path)
+        is_sensitive_path(path)
+            || std::path::Path::new(path)
+                .ancestors()
+                .any(|p| !p.as_os_str().is_empty() && self.excluded.is_match(p))
     }
 
     /// Snapshot of per-tool telemetry, sorted by tool name.
@@ -523,11 +540,12 @@ impl ToolBox {
         if !canon.starts_with(&self.repo_root) {
             return Err("path escapes repo root".into());
         }
-        for comp in canon.strip_prefix(&self.repo_root).unwrap().components() {
-            let s = comp.as_os_str().to_string_lossy();
-            if Self::is_internal_dir(&s) {
-                return Err(format!("path under {s} is not readable"));
-            }
+        let relative = canon.strip_prefix(&self.repo_root).unwrap();
+        let relative = relative.to_string_lossy();
+        #[cfg(windows)]
+        let relative = relative.replace('\\', "/");
+        if self.is_excluded(&relative) {
+            return Err("resolved path is excluded by the repository content policy".into());
         }
         Ok(canon)
     }
@@ -555,6 +573,10 @@ impl ToolBox {
             }
             None => {
                 let canon = self.resolve_path(path)?;
+                let meta = canon.metadata().map_err(|e| format!("read {path}: {e}"))?;
+                if !meta.is_file() || meta.len() > MAX_READ_BYTES as u64 {
+                    return Err("expected a regular file up to 4 MiB".into());
+                }
                 std::fs::read_to_string(&canon).map_err(|e| format!("read {path}: {e}"))?
             }
         };
@@ -565,25 +587,19 @@ impl ToolBox {
             .insert(path.to_string());
         let start = args["start_line"].as_u64().unwrap_or(1).max(1) as usize;
         let end = args["end_line"].as_u64().map(|e| e as usize);
-        let lines: Vec<&str> = text.lines().collect();
         let mut out = String::new();
-        let mut n = 0usize;
-        for (i, l) in lines.iter().enumerate() {
+        for (i, l) in text.lines().enumerate().skip(start - 1) {
             let ln = i + 1;
-            if ln < start {
-                continue;
-            }
             if let Some(e) = end
                 && ln > e
             {
                 break;
             }
-            if n >= 400 {
+            if ln - start >= 400 {
                 out.push_str("...[max 400 lines per call]\n");
                 break;
             }
             out.push_str(&format!("{}| {}\n", ln, l));
-            n += 1;
         }
         Ok(out)
     }
@@ -608,56 +624,90 @@ impl ToolBox {
             return Err("pattern must not be empty".into());
         }
         let limit = args["limit"].as_u64().unwrap_or(40).clamp(1, 200) as usize;
-        let out = tokio::time::timeout(
+        let (lines, more) = tokio::time::timeout(
             LOCAL_TOOL_TIMEOUT,
-            crate::git::grep(
+            crate::git::grep_at(
                 &self.repo_root,
+                self.head.as_deref(),
                 pat,
                 args["path_glob"].as_str(),
                 &self.vera.exclude,
+                limit,
+                |p| !self.is_excluded(p),
             ),
         )
         .await
         .map_err(|_| "grep_repo timed out".to_string())?
         .map_err(|e| e.to_string())?;
-        let mut lines: Vec<&str> = out
-            .lines()
-            .filter(|l| !Self::is_internal_path(l.split(':').next().unwrap_or("")))
-            .collect();
-        let total = lines.len();
-        lines.truncate(limit);
         if lines.is_empty() {
             return Ok("no matches".into());
         }
         let mut s = lines.join("\n");
         s.push('\n');
-        if total > limit {
-            s.push_str(&format!(
-                "...[{} more matching lines; narrow the pattern or path_glob]\n",
-                total - limit
-            ));
+        if more {
+            s.push_str("...[more matching lines omitted; narrow the pattern or path_glob]\n");
         }
         Ok(s)
     }
 
+    async fn head_tracked_files(&self) -> Result<Option<&HashSet<String>>, String> {
+        let Some(head) = self.head.as_deref() else {
+            return Ok(None);
+        };
+        let tracked = self
+            .head_files
+            .get_or_try_init(|| async {
+                tokio::time::timeout(
+                    LOCAL_TOOL_TIMEOUT,
+                    crate::git::tracked_files(&self.repo_root, head),
+                )
+                .await
+                .map_err(|_| anyhow::anyhow!("list tracked files at reviewed head timed out"))?
+            })
+            .await
+            .map_err(|e| format!("list tracked files at reviewed head: {e}"))?;
+        Ok(Some(tracked))
+    }
+
     async fn find_files(&self, args: &Value) -> Result<String, String> {
         let glob = args["glob"].as_str().ok_or("missing glob")?;
-        let files = tokio::time::timeout(
-            LOCAL_TOOL_TIMEOUT,
-            crate::git::ls_files(&self.repo_root, Some(glob), &self.vera.exclude),
-        )
-        .await
-        .map_err(|_| "find_files timed out".to_string())?
-        .map_err(|e| e.to_string())?;
-        let files: Vec<&String> = files
-            .iter()
-            .filter(|f| !Self::is_internal_path(f))
-            .collect();
+        let mut files: Vec<String> = if let Some(tracked) = self.head_tracked_files().await? {
+            let trimmed = glob.trim();
+            let matcher = if trimmed.is_empty() || trimmed == "**" {
+                None
+            } else {
+                // Match `git ls-files -- :(glob)<glob>` semantics: `*` stays
+                // within one path segment unless `**` is used.
+                let g = globset::GlobBuilder::new(trimmed)
+                    .literal_separator(true)
+                    .build()
+                    .map_err(|_| format!("invalid glob {glob:?}"))?;
+                Some(g.compile_matcher())
+            };
+            let mut list: Vec<String> = tracked
+                .iter()
+                .filter(|f| !self.is_excluded(f))
+                .filter(|f| matcher.as_ref().is_none_or(|m| m.is_match(f.as_str())))
+                .cloned()
+                .collect();
+            list.sort();
+            list
+        } else {
+            let raw = tokio::time::timeout(
+                LOCAL_TOOL_TIMEOUT,
+                crate::git::ls_files(&self.repo_root, Some(glob), &self.vera.exclude),
+            )
+            .await
+            .map_err(|_| "find_files timed out".to_string())?
+            .map_err(|e| e.to_string())?;
+            raw.into_iter().filter(|f| !self.is_excluded(f)).collect()
+        };
         if files.is_empty() {
             return Ok("no files match".into());
         }
         let total = files.len();
-        let mut s: String = files.iter().take(200).map(|f| format!("{f}\n")).collect();
+        files.truncate(200);
+        let mut s: String = files.iter().map(|f| format!("{f}\n")).collect();
         if total > 200 {
             s.push_str(&format!(
                 "...[{} more files; narrow the glob]\n",
@@ -668,19 +718,9 @@ impl ToolBox {
     }
 
     async fn render_vera_results(&self, v: Value) -> Result<String, String> {
-        let tracked = match self.head.as_deref() {
-            Some(head) => Some(
-                self.head_files
-                    .get_or_try_init(|| async {
-                        crate::git::tracked_files(&self.repo_root, head).await
-                    })
-                    .await
-                    .map_err(|e| format!("list tracked files at reviewed head: {e}"))?,
-            ),
-            None => None,
-        };
-        let (v, omitted) = filter_search(v, tracked, |path| self.is_excluded(path));
-        let mut output = render_search(&v);
+        let tracked = self.head_tracked_files().await?;
+        let (items, omitted) = filter_search(&v, tracked, |path| self.is_excluded(path))?;
+        let mut output = render_search(&items);
         if omitted > 0 {
             if !output.is_empty() && !output.ends_with('\n') {
                 output.push('\n');
@@ -754,11 +794,12 @@ impl ToolBox {
             "diff_context" => {
                 let path = args["path"].as_str().ok_or("missing path")?;
                 let line = args["line"].as_u64().ok_or("missing line")? as u32;
-                self.diff.diff_context(path, line)
+                self.diff
+                    .diff_context_bounded(path, line, self.max_output_bytes)
             }
             "vera_search" => {
                 let q = args["query"].as_str().ok_or("missing query")?;
-                let limit = args["limit"].as_u64().unwrap_or(8).min(20) as u32;
+                let limit = args["limit"].as_u64().unwrap_or(8).clamp(1, 20) as u32;
                 let v = self
                     .vera
                     .search(
@@ -775,7 +816,7 @@ impl ToolBox {
             "vera_references" => {
                 let sym = args["symbol"].as_str().ok_or("missing symbol")?;
                 let callees = args["direction"].as_str() == Some("callees");
-                let limit = args["limit"].as_u64().unwrap_or(20) as u32;
+                let limit = args["limit"].as_u64().unwrap_or(20).clamp(1, 200) as u32;
                 let v = self
                     .vera
                     .references(sym, callees, limit)
@@ -785,7 +826,7 @@ impl ToolBox {
             }
             "vera_grep" => {
                 let pat = args["pattern"].as_str().ok_or("missing pattern")?;
-                let limit = args["limit"].as_u64().unwrap_or(30) as u32;
+                let limit = args["limit"].as_u64().unwrap_or(30).clamp(1, 200) as u32;
                 let v = self
                     .vera
                     .grep(pat, args["path_glob"].as_str(), limit)
@@ -794,7 +835,9 @@ impl ToolBox {
                 self.render_vera_results(v).await
             }
             "vera_overview" => {
-                let v = self.vera.overview().await.map_err(|e| e.to_string())?;
+                let mut v = self.vera.overview().await.map_err(|e| e.to_string())?;
+                let tracked = self.head_tracked_files().await?;
+                filter_overview(&mut v, tracked, |p| self.is_excluded(p));
                 Ok(serde_json::to_string(&v).unwrap_or_default())
             }
             other => Err(format!("unknown tool {other}")),
@@ -852,7 +895,7 @@ impl ToolBox {
             .find(|s| s.name == name)
             .ok_or("unknown skill")?;
         let file = match args.get("file") {
-            None => "SKILL.md",
+            None | Some(Value::Null) => "SKILL.md",
             Some(v) => v.as_str().ok_or("file must be a relative path")?,
         };
         if file.is_empty()
@@ -890,25 +933,12 @@ impl ToolBox {
     }
 }
 
+type SearchHit<'a> = (&'a str, &'a Value);
+
 /// Render vera JSON results into compact `path:start-end [type name]` blocks.
-fn render_search(v: &Value) -> String {
+fn render_search(items: &[SearchHit<'_>]) -> String {
     let mut out = String::new();
-    // Tolerate several shapes: {results:[...]}, [...], {matches:[...]}
-    let items: Vec<&Value> = if let Some(a) = v.as_array() {
-        a.iter().collect()
-    } else if let Some(a) = v["results"].as_array() {
-        a.iter().collect()
-    } else if let Some(a) = v["matches"].as_array() {
-        a.iter().collect()
-    } else {
-        return serde_json::to_string_pretty(v).unwrap_or_default();
-    };
-    for it in items {
-        let path = it["path"]
-            .as_str()
-            .or_else(|| it["file_path"].as_str())
-            .or_else(|| it["file"].as_str())
-            .unwrap_or("?");
+    for &(path, it) in items {
         let start = it["start_line"]
             .as_u64()
             .or_else(|| it["line_start"].as_u64())
@@ -936,52 +966,208 @@ fn render_search(v: &Value) -> String {
     out
 }
 
-fn filter_search(
-    mut v: Value,
+fn filter_search<'a>(
+    v: &'a Value,
     tracked: Option<&HashSet<String>>,
     is_excluded: impl Fn(&str) -> bool,
-) -> (Value, usize) {
-    let omitted = if v.is_array() {
-        filter_search_items(
-            v.as_array_mut().expect("array checked above"),
-            tracked,
-            &is_excluded,
-        )
-    } else if v["results"].is_array() {
-        filter_search_items(
-            v["results"].as_array_mut().expect("array checked above"),
-            tracked,
-            &is_excluded,
-        )
-    } else if v["matches"].is_array() {
-        filter_search_items(
-            v["matches"].as_array_mut().expect("array checked above"),
-            tracked,
-            &is_excluded,
-        )
-    } else {
-        0
-    };
-    (v, omitted)
-}
-
-fn filter_search_items(
-    items: &mut Vec<Value>,
-    tracked: Option<&HashSet<String>>,
-    is_excluded: &impl Fn(&str) -> bool,
-) -> usize {
-    let original_len = items.len();
-    items.retain(|item| {
+) -> Result<(Vec<SearchHit<'a>>, usize), String> {
+    // Never forward an unknown envelope: its paths haven't passed content policy.
+    let items = v
+        .as_array()
+        .or_else(|| v["results"].as_array())
+        .or_else(|| v["matches"].as_array())
+        .ok_or("unsupported Vera result format")?;
+    let mut kept = Vec::new();
+    for item in items {
         let path = item["path"]
             .as_str()
             .or_else(|| item["file_path"].as_str())
             .or_else(|| item["file"].as_str());
         match path {
-            Some(path) => !is_excluded(path) && tracked.is_none_or(|files| files.contains(path)),
-            None => tracked.is_none(),
+            Some(path)
+                if !is_excluded(path) && tracked.is_none_or(|files| files.contains(path)) =>
+            {
+                kept.push((path, item))
+            }
+            None if tracked.is_none() => kept.push(("?", item)),
+            _ => {}
         }
-    });
-    original_len - items.len()
+    }
+    let omitted = items.len() - kept.len();
+    Ok((kept, omitted))
+}
+
+/// Filter paths inside a `vera overview` JSON response against the content
+/// policy and tracked head tree so sensitive or untracked files never leak.
+fn filter_overview(
+    v: &mut Value,
+    tracked: Option<&HashSet<String>>,
+    is_excluded: impl Fn(&str) -> bool + Copy,
+) {
+    let tracked_dirs: HashSet<&str> = tracked
+        .map(|files| {
+            let mut dirs = HashSet::new();
+            for p in files {
+                let mut cur = p.as_str();
+                while let Some((dir, _)) = cur.rsplit_once('/') {
+                    if !dirs.insert(dir) {
+                        break;
+                    }
+                    cur = dir;
+                }
+            }
+            dirs
+        })
+        .unwrap_or_default();
+    filter_overview_inner(v, tracked, &tracked_dirs, false, is_excluded);
+}
+
+fn looks_like_overview_path(s: &str) -> bool {
+    if s.contains('/') {
+        return true;
+    }
+    if s.starts_with('.') && s.len() > 1 {
+        return true;
+    }
+    if let Some((stem, ext)) = s.rsplit_once('.')
+        && !stem.is_empty()
+        && !ext.is_empty()
+        && ext.len() <= 10
+        && ext.bytes().all(|b| b.is_ascii_alphanumeric())
+        && !s.bytes().all(|b| b.is_ascii_digit() || b == b'.')
+    {
+        return true;
+    }
+    matches!(s, "Makefile" | "Dockerfile" | "LICENSE" | "CHANGELOG")
+}
+
+fn is_tracked_path_or_dir(s: &str, files: &HashSet<String>, dirs: &HashSet<&str>) -> bool {
+    files.contains(s) || dirs.contains(s)
+}
+
+/// Whether string field `key: value` of an overview object names an excluded
+/// or untracked path. Label-like fields (language, kind, …) are kept even
+/// when their value resembles a filename, e.g. `"language": "Node.js"`.
+fn overview_value_is_hidden_path(
+    key: &str,
+    value: &str,
+    tracked: Option<&HashSet<String>>,
+    tracked_dirs: &HashSet<&str>,
+    is_excluded: impl Fn(&str) -> bool,
+) -> bool {
+    let path_key = matches!(
+        key,
+        "path" | "file" | "file_path" | "dir" | "directory" | "largest" | "entry_point"
+    );
+    let label_key = matches!(
+        key,
+        "language"
+            | "symbol_type"
+            | "name"
+            | "kind"
+            | "type"
+            | "label"
+            | "title"
+            | "description"
+            | "index_size_human"
+    );
+    if label_key && !value.contains('/') && !value.starts_with('.') {
+        return false;
+    }
+    if is_excluded(value) {
+        return true;
+    }
+    tracked.is_some_and(|files| {
+        (path_key || looks_like_overview_path(value))
+            && !is_tracked_path_or_dir(value.trim_end_matches('/'), files, tracked_dirs)
+    })
+}
+
+fn filter_overview_inner(
+    v: &mut Value,
+    tracked: Option<&HashSet<String>>,
+    tracked_dirs: &HashSet<&str>,
+    path_context: bool,
+    is_excluded: impl Fn(&str) -> bool + Copy,
+) {
+    match v {
+        Value::Array(items) => {
+            items.retain_mut(|item| {
+                if let Some(obj) = item.as_object() {
+                    let path = obj
+                        .get("path")
+                        .and_then(Value::as_str)
+                        .or_else(|| obj.get("file_path").and_then(Value::as_str))
+                        .or_else(|| obj.get("file").and_then(Value::as_str));
+                    if let Some(p) = path
+                        && (is_excluded(p) || tracked.is_some_and(|files| !files.contains(p)))
+                    {
+                        return false;
+                    }
+                    // Directory entries (e.g. Vera's `top_directories`) must
+                    // name a tracked directory prefix or file.
+                    let dir = obj
+                        .get("directory")
+                        .and_then(Value::as_str)
+                        .or_else(|| obj.get("dir").and_then(Value::as_str));
+                    if let Some(d) = dir
+                        && (is_excluded(d)
+                            || tracked.is_some_and(|files| {
+                                !is_tracked_path_or_dir(
+                                    d.trim_end_matches('/'),
+                                    files,
+                                    tracked_dirs,
+                                )
+                            }))
+                    {
+                        return false;
+                    }
+                } else if let Some(s) = item.as_str()
+                    && (is_excluded(s)
+                        || tracked.is_some_and(|files| {
+                            (path_context || looks_like_overview_path(s))
+                                && !is_tracked_path_or_dir(s, files, tracked_dirs)
+                        }))
+                {
+                    return false;
+                }
+                filter_overview_inner(item, tracked, tracked_dirs, false, is_excluded);
+                true
+            });
+        }
+        Value::Object(map) => {
+            map.retain(|k, val| {
+                if is_excluded(k)
+                    || tracked.is_some_and(|files| {
+                        (path_context || looks_like_overview_path(k))
+                            && !is_tracked_path_or_dir(k, files, tracked_dirs)
+                    })
+                {
+                    return false;
+                }
+                if let Some(sv) = val.as_str()
+                    && overview_value_is_hidden_path(k, sv, tracked, tracked_dirs, is_excluded)
+                {
+                    return false;
+                }
+                let child_path_context = matches!(
+                    k.as_str(),
+                    "files"
+                        | "paths"
+                        | "directories"
+                        | "top_directories"
+                        | "entry_points"
+                        | "entries"
+                        | "top_files"
+                        | "sources"
+                        | "by_file"
+                );
+                filter_overview_inner(val, tracked, tracked_dirs, child_path_context, is_excluded);
+                true
+            });
+        }
+        _ => {}
+    }
 }
 
 #[cfg(test)]
@@ -1008,8 +1194,6 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test]
     async fn vera_tools_filter_working_tree_and_excluded_hits() {
-        use std::os::unix::fs::PermissionsExt;
-
         let repo = tempfile::tempdir().unwrap();
         run_git(repo.path(), &["init", "-q"]);
         std::fs::create_dir_all(repo.path().join("src")).unwrap();
@@ -1033,7 +1217,7 @@ mod tests {
             .unwrap();
         std::fs::write(repo.path().join("working-only.rs"), "untracked\n").unwrap();
         let exe = repo.path().join("fake-vera");
-        std::fs::write(
+        crate::fsutil::write_script(
             &exe,
             r#"#!/bin/sh
 cat <<'JSON'
@@ -1045,9 +1229,7 @@ cat <<'JSON'
 ]}
 JSON
 "#,
-        )
-        .unwrap();
-        std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(0o755)).unwrap();
+        );
         let vera = VeraClient {
             exe,
             repo_root: repo.path().to_path_buf(),
@@ -1148,16 +1330,98 @@ JSON
             json!([{"path":"tracked.rs"},{"file":"loose.rs"}]),
             json!({"matches":[{"file_path":"tracked.rs"},{"file":"loose.rs"}]}),
         ] {
-            let (filtered, omitted) = filter_search(value, Some(&files), |path| path == ".env");
+            let (filtered, omitted) =
+                filter_search(&value, Some(&files), |path| path == ".env").unwrap();
             assert_eq!(omitted, 1);
-            assert_eq!(
-                filtered
-                    .as_array()
-                    .or_else(|| filtered["matches"].as_array())
-                    .unwrap()
-                    .len(),
-                1
-            );
+            assert_eq!(filtered.len(), 1);
+            assert_eq!(filtered[0].0, "tracked.rs");
         }
+        // Overview filtering must also drop untracked bare filenames and object keys
+        // while keeping schema keys and tracked directory prefixes.
+        let tracked = HashSet::from(["src/lib.rs".to_string(), "Cargo.toml".to_string()]);
+        let mut overview = json!({
+            "languages": ["rust"],
+            "directories": {"src": 1, "untracked_dir/sub": 2},
+            "files": ["src/lib.rs", "Cargo.toml", "untracked.rs", "scratch_file"],
+            "by_file": {"src/lib.rs": 10, "untracked.rs": 3},
+            "extra": {"src/untracked.rs": 1, "untracked.rs": 2, "count": 4}
+        });
+        filter_overview(&mut overview, Some(&tracked), |p| p == ".env");
+        assert_eq!(overview["languages"], json!(["rust"]));
+        assert_eq!(overview["directories"], json!({"src": 1}));
+        assert_eq!(overview["files"], json!(["src/lib.rs", "Cargo.toml"]));
+        assert_eq!(overview["by_file"], json!({"src/lib.rs": 10}));
+        assert_eq!(overview["extra"], json!({"count": 4}));
+
+        // Vera's overview shape: bare directory entries and string path values
+        // are filtered, while labels and non-path fields survive.
+        let mut overview = json!({
+            "file_count": 3,
+            "index_size_human": "1.2 MB",
+            "languages": [{"language": "Rust", "files": 1}, {"language": "Node.js", "files": 1}],
+            "top_directories": [
+                {"directory": "src", "files": 1},
+                {"directory": "untracked_dir", "files": 2},
+                {"directory": "secrets", "files": 1}
+            ],
+            "directories": ["src", "untracked_dir"],
+            "hotspots": [{"file_path": "src/lib.rs", "chunks": 3}, {"file_path": "gone.rs", "chunks": 9}],
+            "summary": {
+                "largest": ".env",
+                "newest": "untracked.rs",
+                "home": "src",
+                "main": "src/lib.rs",
+                "language": "Node.js",
+                "note": "plain words",
+                "count": 2
+            }
+        });
+        filter_overview(&mut overview, Some(&tracked), |p| {
+            p == ".env" || p == "secrets"
+        });
+        assert_eq!(overview["file_count"], json!(3));
+        assert_eq!(overview["index_size_human"], json!("1.2 MB"));
+        assert_eq!(
+            overview["languages"],
+            json!([{"language": "Rust", "files": 1}, {"language": "Node.js", "files": 1}])
+        );
+        assert_eq!(
+            overview["top_directories"],
+            json!([{"directory": "src", "files": 1}])
+        );
+        assert_eq!(overview["directories"], json!(["src"]));
+        assert_eq!(
+            overview["hotspots"],
+            json!([{"file_path": "src/lib.rs", "chunks": 3}])
+        );
+        assert_eq!(
+            overview["summary"],
+            json!({
+                "home": "src",
+                "main": "src/lib.rs",
+                "language": "Node.js",
+                "note": "plain words",
+                "count": 2
+            })
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn content_policy_covers_resolved_files_and_unknown_vera_envelopes() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        std::fs::write(root.join(".env"), "private").unwrap();
+        std::os::unix::fs::symlink(".env", root.join("alias")).unwrap();
+        let mut vera = VeraClient::disabled(&root);
+        vera.exclude = vec![".env".into()];
+        let tools = ToolBox::new(root, Arc::new(DiffSet::default()), Arc::new(vera), 1024);
+        let err = tools.read_file(&json!({"path":"alias"})).await.unwrap_err();
+        assert!(err.contains("excluded"));
+        let err = tools
+            .render_vera_results(json!({"hits":[{"file":".env","content":"private"}]}))
+            .await
+            .unwrap_err();
+        assert_eq!(err, "unsupported Vera result format");
     }
 }

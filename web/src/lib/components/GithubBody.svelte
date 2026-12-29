@@ -5,12 +5,14 @@
   const long = $derived(collapsible && (body.split('\n').length > 25 || body.length > 2400));
 </script>
 
-<div class="github-body" class:clamped={long && !expanded}>{@html renderGithub(body)}</div>
+<div class={['github-body', { clamped: long && !expanded }]}>{@html renderGithub(body)}</div>
 {#if long}<button
     class="button small ghost disclosure"
     aria-expanded={expanded}
-    onclick={() => (expanded = !expanded)}>{expanded ? 'Show less' : 'Show more'}</button
-  >{/if}
+    onclick={() => (expanded = !expanded)}
+  >
+    {expanded ? 'Show less' : 'Show more'}
+  </button>{/if}
 
 <style>
   .github-body {

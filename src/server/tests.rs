@@ -50,6 +50,7 @@ fn pr(head: &str) -> Value {
 
 fn job(head: &str) -> events::Job {
     events::Job {
+        preset: None,
         id: uuid::Uuid::new_v4().simple().to_string(),
         trigger: "webhook".into(),
         comment: None,
@@ -132,7 +133,12 @@ fn event_mapping() {
     v["check_run"] = json!({"name": "Revera", "external_id": "7", "app": {"id": 42}});
     assert!(matches!(
         events::map("check_run", &v, 42).unwrap(),
-        events::Event::Rerequest(_, 7)
+        events::Event::Rerequest(_, 7, None)
+    ));
+    v["check_run"]["external_id"] = json!("7:job");
+    assert!(matches!(
+        events::map("check_run", &v, 42).unwrap(),
+        events::Event::Rerequest(_, 7, Some(job)) if job == "job"
     ));
     v["check_run"]["app"]["id"] = json!(99);
     assert!(matches!(
@@ -270,7 +276,7 @@ fn jwt_signs_and_verifies_generated_key() {
         &jsonwebtoken::Validation::new(jsonwebtoken::Algorithm::RS256),
     )
     .unwrap();
-    let now = chrono::Utc::now().timestamp();
+    let now = crate::timeutil::now_unix();
     assert_eq!(decoded.claims["iss"], "42");
     assert!((decoded.claims["iat"].as_i64().unwrap() - (now - 60)).abs() <= 1);
     assert!((decoded.claims["exp"].as_i64().unwrap() - (now + 540)).abs() <= 1);
@@ -618,6 +624,7 @@ fn child_environment_is_token_scoped() {
 fn git(directory: &Path, args: &[&str]) {
     let output = std::process::Command::new("git")
         .current_dir(directory)
+        .args(["-c", "commit.gpgsign=false"])
         .args(args)
         .output()
         .unwrap();
@@ -1023,8 +1030,9 @@ async fn administrator(server: &Server) -> (String, String) {
             avatar_url: "https://example.com/avatar".into(),
         },
         csrf: csrf.clone(),
-        exp: chrono::Utc::now().timestamp() + 3600,
+        exp: crate::timeutil::now_unix() + 3600,
         kind: "session".into(),
+        epoch: 0,
     };
     (
         format!(
@@ -1207,6 +1215,30 @@ async fn repository_guidance_patch_validates_trims_and_resets() {
         notes.starts_with("key ") && !notes.ends_with(' '),
         "{notes}"
     );
+    // Partial PUT omitting admins and allowed_owners preserves saved values.
+    {
+        let mut d = server.dashboard.lock().await;
+        d.preferences.admins = vec!["admin".into()];
+        d.preferences.allowed_owners = vec!["owner".into()];
+    }
+    assert_eq!(
+        client
+            .put(&settings)
+            .header("Cookie", &cookie)
+            .header("X-Revera-CSRF", &csrf)
+            .json(&json!({"review_drafts": true}))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        200
+    );
+    let after: dashboard::Preferences =
+        serde_json::from_str(&std::fs::read_to_string(data.path().join("settings.json")).unwrap())
+            .unwrap();
+    assert_eq!(after.admins, vec!["admin"]);
+    assert_eq!(after.allowed_owners, vec!["owner"]);
+    assert!(after.review_drafts);
     task.abort();
 }
 
@@ -1451,6 +1483,7 @@ async fn csrf_secrets_and_config_validation() {
         .unwrap();
     assert_eq!(public["authenticated"], false);
     assert!(public.get("csrf").is_none());
+    assert!(public.get("version").is_none());
     let session: Value = client
         .get(format!("{url}/api/session"))
         .header("Cookie", &cookie)
@@ -1462,6 +1495,7 @@ async fn csrf_secrets_and_config_validation() {
         .unwrap();
     assert_eq!(session["authenticated"], true);
     assert_eq!(session["csrf"], csrf);
+    assert_eq!(session["version"], env!("CARGO_PKG_VERSION"));
     let endpoint = format!("{url}/api/secrets/REVIEW_API_KEY");
     assert_eq!(
         client
@@ -1546,10 +1580,46 @@ async fn csrf_secrets_and_config_validation() {
         dashboard.secrets.remove("REVERA_TEST_SEARCH_ON");
         assert!(status.iter().any(|secret| secret["name"] == "EXA_API_KEY"));
     }
-    // Use an existing non-blank variable to cover both sources without mutating
-    // the process environment while other tests are running.
-    assert!(crate::config::env_is_set("PATH"));
-    let override_endpoint = format!("{url}/api/secrets/PATH");
+    // Dangerous process environment variables must be rejected as dashboard secrets,
+    // while legacy reserved entries already present in state are ignored at runtime
+    // and can still be deleted via the API.
+    let blocked_path = client
+        .put(format!("{url}/api/secrets/PATH"))
+        .header("Cookie", &cookie)
+        .header("X-Revera-CSRF", &csrf)
+        .json(&json!({"value": "dashboard-override-test-credential"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(blocked_path.status(), 422);
+    {
+        let mut dashboard = server.dashboard.lock().await;
+        dashboard
+            .secrets
+            .insert("PATH".into(), "/attacker/bin".into());
+        assert_ne!(dashboard.env("PATH").as_deref(), Some("/attacker/bin"));
+        let child_env = runner::child_env_with_secrets(
+            "GITHUB_TOKEN",
+            "tok",
+            &server.settings.data_dir,
+            "o/r",
+            &dashboard.secrets,
+        );
+        assert!(!child_env.iter().any(|(k, _)| k == "PATH"));
+    }
+    let deleted_legacy = client
+        .delete(format!("{url}/api/secrets/PATH"))
+        .header("Cookie", &cookie)
+        .header("X-Revera-CSRF", &csrf)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(deleted_legacy.status(), 200);
+    assert!(!server.dashboard.lock().await.secrets.contains_key("PATH"));
+    // Use an existing non-blank non-reserved variable to cover both sources without
+    // mutating the process environment while other tests are running.
+    assert!(crate::config::env_is_set("CARGO_PKG_NAME"));
+    let override_endpoint = format!("{url}/api/secrets/CARGO_PKG_NAME");
     let override_status: Value = client
         .put(&override_endpoint)
         .header("Cookie", &cookie)
@@ -1565,7 +1635,7 @@ async fn csrf_secrets_and_config_validation() {
         .unwrap();
     assert_eq!(
         override_status,
-        json!({"name": "PATH", "source": "dashboard", "environment": true})
+        json!({"name": "CARGO_PKG_NAME", "source": "dashboard", "environment": true})
     );
     assert!(
         server
@@ -1589,7 +1659,7 @@ async fn csrf_secrets_and_config_validation() {
         .unwrap();
     assert_eq!(
         removed,
-        json!({"name": "PATH", "source": "environment", "environment": true})
+        json!({"name": "CARGO_PKG_NAME", "source": "environment", "environment": true})
     );
     for name in [
         "BAD-NAME",
@@ -1597,6 +1667,10 @@ async fn csrf_secrets_and_config_validation() {
         "GITHUB_TOKEN",
         "ACTIONS_RUNTIME_TOKEN",
         "CUSTOM_TOKEN",
+        "LD_PRELOAD",
+        "GIT_SSH_COMMAND",
+        "HTTPS_PROXY",
+        "SSH_AUTH_SOCK",
     ] {
         let response = client
             .put(format!("{url}/api/secrets/{name}"))
@@ -2225,6 +2299,198 @@ async fn setup_stage_requires_active_retrieval_keys() {
 }
 
 #[tokio::test]
+async fn model_presets_select_reviews_tests_and_the_server_default() {
+    let mock = MockServer::start().await;
+    let (_data, server) = server(&mock, runner::Runner::current().unwrap(), true).await;
+    let (cookie, csrf) = administrator(&server).await;
+    let (url, task) = http(server.clone()).await;
+    let client = reqwest::Client::new();
+    let send = async |method: &str, route: &str, body: Value| {
+        let response = client
+            .request(method.parse().unwrap(), format!("{url}{route}"))
+            .header("Cookie", &cookie)
+            .header("X-Revera-CSRF", &csrf)
+            .json(&body)
+            .send()
+            .await
+            .unwrap();
+        let status = response.status().as_u16();
+        (status, response.json::<Value>().await.unwrap_or_default())
+    };
+    let yaml = format!(
+        "{CONFIG}model_presets:\n  strong:\n    investigator:\n      protocol: openai-chat\n      base_url: {}/v1\n      api_key_env: STRONG_PRESET_KEY\n      model: strong-model\nvera:\n  enabled: false\n",
+        mock.uri()
+    );
+    let secret = json!({"value": "primary-preset-secret"});
+    assert_eq!(
+        send("PUT", "/api/secrets/REVIEW_API_KEY", secret).await.0,
+        200
+    );
+    // Saving checks every preset, so a missing key is found before a review needs it.
+    let (status, body) = send("PUT", "/api/settings/config", json!({"yaml": yaml})).await;
+    assert_eq!(status, 422);
+    assert!(body.to_string().contains("strong"), "{body}");
+    let secret = json!({"value": "strong-preset-secret"});
+    assert_eq!(
+        send("PUT", "/api/secrets/STRONG_PRESET_KEY", secret)
+            .await
+            .0,
+        200
+    );
+    assert_eq!(
+        send("PUT", "/api/settings/config", json!({"yaml": yaml}))
+            .await
+            .0,
+        200
+    );
+    assert_eq!(
+        send("GET", "/api/model-presets", json!({})).await.1,
+        json!({"presets": ["strong", "primary"], "default": "primary", "repos": {}})
+    );
+
+    Mock::given(method("POST"))
+        .and(path("/v1/chat/completions"))
+        .and(header("Authorization", "Bearer strong-preset-secret"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "choices": [{"message": {"role": "assistant", "content": "OK"}}]
+        })))
+        .expect(2)
+        .mount(&mock)
+        .await;
+    let test = json!({"role": "investigator", "preset": "strong"});
+    // Testing a preset that reviews don't use by default leaves health alone.
+    assert_eq!(
+        send("POST", "/api/settings/test", test.clone()).await.1["ok"],
+        true
+    );
+    assert!(server.dashboard.lock().await.health.is_empty());
+    // Embeddings are shared by every preset, so their health is always recorded.
+    let embedding = json!({"role": "embedding", "preset": "strong"});
+    send("POST", "/api/settings/test", embedding).await;
+    assert!(
+        server
+            .dashboard
+            .lock()
+            .await
+            .health
+            .contains_key("embedding")
+    );
+    // A review records the preset it ran with.
+    let preset = async |requested: Option<&str>, server_config: bool| {
+        let mut job = job("preset-head");
+        job.preset = requested.map(Into::into);
+        let config = {
+            let mut dashboard = server.dashboard.lock().await;
+            let summary = dashboard::JobSummary::queued(&job);
+            dashboard.jobs.insert(job.id.clone(), summary);
+            dashboard.parse(&yaml).unwrap()
+        };
+        let selected = runner::review_preset(&server, &job, &config, server_config).await;
+        let recorded = server.dashboard.lock().await.jobs[&job.id].preset.clone();
+        if let Ok(selected) = &selected {
+            assert_eq!(selected, &recorded);
+        }
+        selected.ok()
+    };
+    let unknown = json!({"default_preset": "missing"});
+    assert_eq!(send("PUT", "/api/settings/server", unknown).await.0, 422);
+    let default = json!({"default_preset": "strong"});
+    // Without a default, reviews record that they ran with the primary models.
+    assert_eq!(preset(None, true).await, Some(Some("primary".into())));
+    assert_eq!(send("PUT", "/api/settings/server", default).await.0, 200);
+    // Earlier connection tests say nothing about the new default.
+    assert!(server.dashboard.lock().await.health.is_empty());
+    assert_eq!(send("POST", "/api/settings/test", test).await.1["ok"], true);
+    assert_eq!(
+        server.dashboard.lock().await.health["investigator"]["model"],
+        "strong-model"
+    );
+    // Clients that don't know about presets must not reset the default.
+    assert_eq!(
+        send(
+            "PUT",
+            "/api/settings/server",
+            json!({"review_drafts": true})
+        )
+        .await
+        .0,
+        200
+    );
+
+    assert_eq!(preset(None, true).await, Some(Some("strong".into())));
+    assert_eq!(preset(None, false).await, Some(None));
+    // A repository's own preset replaces the default, but not a requested one.
+    server.dashboard.lock().await.repos.insert(
+        "owner/repo".into(),
+        dashboard::RepoInfo {
+            repo: events::Repo::parse(&repository(), 9).unwrap(),
+            private: false,
+            has_override: false,
+            html_url: String::new(),
+            open_prs: None,
+        },
+    );
+    let one = "/api/repos/owner/repo";
+    let missing = json!({"preset": "missing"});
+    assert_eq!(send("PATCH", one, missing).await.0, 422);
+    let own = json!({"preset": "primary"});
+    assert_eq!(send("PATCH", one, own).await.0, 200);
+    assert_eq!(preset(None, true).await, Some(Some("primary".into())));
+    assert_eq!(
+        preset(Some("strong"), true).await,
+        Some(Some("strong".into()))
+    );
+    assert_eq!(preset(None, false).await, Some(None));
+    assert_eq!(
+        send("GET", "/api/model-presets", json!({})).await.1["repos"],
+        json!({"owner/repo": "primary"})
+    );
+    assert_eq!(
+        send("GET", "/api/repos", json!({})).await.1[0]["preset_override"],
+        "primary"
+    );
+    let inherit = json!({"repos": ["owner/repo"], "preset": null});
+    assert_eq!(send("PATCH", "/api/repos", inherit).await.0, 200);
+    assert_eq!(preset(None, true).await, Some(Some("strong".into())));
+    assert_eq!(
+        preset(Some("primary"), true).await,
+        Some(Some("primary".into()))
+    );
+    assert_eq!(preset(Some("missing"), true).await, None);
+    assert_eq!(
+        send(
+            "POST",
+            "/api/external/reviews",
+            json!({"url": "https://github.com/a/b/pull/1", "preset": "missing"})
+        )
+        .await
+        .0,
+        422
+    );
+    // `models` gets the same trust check while a preset is the default.
+    let insecure = yaml.replace("https://api.example.com", "http://api.example.com");
+    assert_ne!(insecure, yaml);
+    let insecure = json!({"yaml": insecure});
+    assert_eq!(send("PUT", "/api/settings/config", insecure).await.0, 422);
+    // Removing a preset from the configuration falls back to `models`, also for a
+    // repository that had chosen it.
+    let own = json!({"preset": "strong"});
+    assert_eq!(send("PATCH", one, own).await.0, 200);
+    let bare = format!("{CONFIG}vera:\n  enabled: false\n");
+    assert_eq!(
+        send("PUT", "/api/settings/config", json!({"yaml": bare}))
+            .await
+            .0,
+        200
+    );
+    assert_eq!(
+        send("GET", "/api/model-presets", json!({})).await.1,
+        json!({"presets": [], "default": "primary", "repos": {}})
+    );
+    task.abort();
+}
+
+#[tokio::test]
 async fn fallback_probes_select_routes_without_affecting_primary_health_or_setup() {
     let mock = MockServer::start().await;
     let (_data, server) = server(&mock, runner::Runner::current().unwrap(), true).await;
@@ -2630,6 +2896,232 @@ async fn job_api_omits_absent_optional_fields_and_state_blob() {
         .unwrap();
     assert!(jobs.get("next").is_none());
     task.abort();
+}
+
+#[tokio::test]
+async fn concurrent_logouts_persist_every_revocation_and_failed_writes_change_nothing() {
+    let mock = MockServer::start().await;
+    let (data, server) = server(&mock, runner::Runner::current().unwrap(), true).await;
+    let (admin, admin_csrf) = administrator(&server).await;
+    server
+        .dashboard
+        .lock()
+        .await
+        .preferences
+        .admins
+        .push("second".into());
+    let second_csrf = "second-csrf".to_string();
+    let second = format!(
+        "{}={}",
+        auth::SESSION,
+        auth::sign(
+            &server.session_key,
+            &auth::Session {
+                user: auth::User {
+                    login: "Second".into(),
+                    avatar_url: String::new(),
+                },
+                csrf: second_csrf.clone(),
+                exp: crate::timeutil::now_unix() + 3600,
+                kind: "session".into(),
+                epoch: 0,
+            },
+        )
+    );
+    let (url, task) = http(server.clone()).await;
+    let client = reqwest::Client::new();
+    let logout = |cookie: String, csrf: String| {
+        let request = client
+            .post(format!("{url}/api/logout"))
+            .header("Cookie", cookie)
+            .header("X-Revera-CSRF", csrf);
+        async move { request.send().await.unwrap().status() }
+    };
+    let (first, other) = tokio::join!(
+        logout(admin.clone(), admin_csrf.clone()),
+        logout(second.clone(), second_csrf.clone())
+    );
+    assert_eq!(first, 200);
+    assert_eq!(other, 200);
+    let persisted = auth::load_session_epochs(data.path()).unwrap();
+    assert_eq!(persisted["admin"].epoch, 1);
+    assert_eq!(persisted["second"].epoch, 1);
+    assert_eq!(auth::min_session_epoch(&server, "admin"), 1);
+    assert_eq!(auth::min_session_epoch(&server, "second"), 1);
+
+    // A write that cannot complete must leave the live revocation map as it was.
+    let (fresh, fresh_csrf) = {
+        let session = auth::Session {
+            user: auth::User {
+                login: "admin".into(),
+                avatar_url: String::new(),
+            },
+            csrf: "fresh-csrf".into(),
+            exp: crate::timeutil::now_unix() + 3600,
+            kind: "session".into(),
+            epoch: 1,
+        };
+        (
+            format!(
+                "{}={}",
+                auth::SESSION,
+                auth::sign(&server.session_key, &session)
+            ),
+            session.csrf,
+        )
+    };
+    std::fs::remove_file(data.path().join("session-epochs.json")).unwrap();
+    std::fs::create_dir(data.path().join("session-epochs.json")).unwrap();
+    assert_eq!(logout(fresh, fresh_csrf).await, 500);
+    assert_eq!(auth::min_session_epoch(&server, "admin"), 1);
+    task.abort();
+}
+
+#[tokio::test]
+async fn reconcile_keeps_known_repository_with_malformed_listing_only_for_its_owner() {
+    // Second listing: the account was renamed between the two API reads.
+    for listing in [
+        json!([{"id": 1, "full_name": 5}, {"id": 3}, {"id": 4}]),
+        json!([
+            {"id": 1, "full_name": "renamed/repo", "default_branch": "main"},
+            {"id": 3, "full_name": "renamed/other", "default_branch": "main"},
+            {"id": 4, "full_name": "renamed/new", "default_branch": "main"}
+        ]),
+    ] {
+        reconcile_unusable_listing(listing).await;
+    }
+}
+
+async fn reconcile_unusable_listing(listing: Value) {
+    let mock = MockServer::start().await;
+    let (_data, server) = server(&mock, runner::Runner::current().unwrap(), true).await;
+    {
+        let mut dashboard = server.dashboard.lock().await;
+        guidance_repo(&mut dashboard);
+        dashboard.repos.insert(
+            "outside/repo".into(),
+            dashboard::RepoInfo {
+                repo: events::Repo::parse(
+                    &json!({"id": 3, "full_name": "outside/repo", "default_branch": "main"}),
+                    9,
+                )
+                .unwrap(),
+                private: false,
+                html_url: "https://github.com/outside/repo".into(),
+                has_override: false,
+                open_prs: Some(2),
+            },
+        );
+    }
+    Mock::given(method("GET"))
+        .and(path("/app/installations"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_json(json!([{"id": 9, "account": {"login": "owner"}}])),
+        )
+        .mount(&mock)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/app/installations/9/access_tokens"))
+        .respond_with(ResponseTemplate::new(201).set_body_json(json!({"token": "t"})))
+        .mount(&mock)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/installation/repositories"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"repositories": listing})))
+        .mount(&mock)
+        .await;
+    reconcile::once(&server).await.unwrap();
+    let dashboard = server.dashboard.lock().await;
+    let names: Vec<_> = dashboard.repos.keys().cloned().collect();
+    assert_eq!(names, ["owner/repo"]);
+    assert_eq!(dashboard.repos["owner/repo"].repo.id, 1);
+}
+
+#[tokio::test]
+async fn guidance_file_reads_survive_a_failed_repository_config_blob() {
+    let mock = MockServer::start().await;
+    let (_data, server) = server(&mock, runner::Runner::current().unwrap(), true).await;
+    let (cookie, _) = administrator(&server).await;
+    guidance_repo(&mut *server.dashboard.lock().await);
+    let (agent_sha, config_sha) = ("b".repeat(40), "c".repeat(40));
+    Mock::given(method("POST"))
+        .and(path("/app/installations/9/access_tokens"))
+        .respond_with(ResponseTemplate::new(201).set_body_json(json!({"token": "t"})))
+        .mount(&mock)
+        .await;
+    // Three tree reads: a failed config read keeps the snapshot out of the cache.
+    Mock::given(method("GET"))
+        .and(path("/repos/owner/repo/git/trees/main"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"sha": "a".repeat(40), "tree": [
+            {"path": "AGENTS.md", "type": "blob", "mode": "100644", "sha": agent_sha, "size": 5},
+            {"path": "revera.yaml", "type": "blob", "mode": "100644", "sha": config_sha, "size": 5}
+        ]})))
+        .expect(3)
+        .mount(&mock)
+        .await;
+    Mock::given(method("GET"))
+        .and(path(format!("/repos/owner/repo/git/blobs/{config_sha}")))
+        .respond_with(ResponseTemplate::new(500))
+        .expect(3)
+        .mount(&mock)
+        .await;
+    Mock::given(method("GET"))
+        .and(path(format!("/repos/owner/repo/git/blobs/{agent_sha}")))
+        .respond_with(ResponseTemplate::new(200).set_body_string("rules"))
+        .expect(1)
+        .mount(&mock)
+        .await;
+    let (url, task) = http(server.clone()).await;
+    let client = reqwest::Client::new();
+    let target = format!("{url}/api/repos/owner/repo/guidance");
+    for _ in 0..2 {
+        let response = client
+            .get(&target)
+            .header("Cookie", &cookie)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), 502);
+        let body: Value = response.json().await.unwrap();
+        assert!(body["error"].as_str().unwrap().contains("HTTP 500"));
+    }
+    let response = client
+        .get(format!("{target}/file?path=AGENTS.md"))
+        .header("Cookie", &cookie)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), 200);
+    assert_eq!(response.text().await.unwrap(), "rules");
+    task.abort();
+}
+
+#[tokio::test]
+async fn queued_token_requests_share_a_failed_mint_without_caching_it() {
+    let mock = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/app/installations/9/access_tokens"))
+        .respond_with(ResponseTemplate::new(404).set_delay(std::time::Duration::from_millis(300)))
+        .expect(2)
+        .mount(&mock)
+        .await;
+    let api = app::Api::new(mock.uri()).unwrap();
+    let app = test_app();
+    let mint = || api.installation_token(&app, 9, Some(1), app::Permissions::ReadPulls);
+    let (first, second, third) = tokio::join!(mint(), mint(), mint());
+    for result in [first, second, third] {
+        let error = result.unwrap_err();
+        assert_eq!(
+            error
+                .downcast_ref::<app::ApiStatus>()
+                .map(|status| status.0),
+            Some(reqwest::StatusCode::NOT_FOUND)
+        );
+        assert!(error.downcast_ref::<app::ApiStatus>().unwrap().denied());
+    }
+    // A request that starts after the failure mints again.
+    assert!(mint().await.is_err());
 }
 
 #[path = "regressions.rs"]

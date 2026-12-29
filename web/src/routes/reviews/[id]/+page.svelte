@@ -9,6 +9,8 @@
   import { triggerLabel } from '#lib/job-labels';
   import { createNotices } from '#lib/notices.svelte';
   import type { JobDetail, ReviewMode, Repository } from '#lib/types';
+  import ModelPresetField from '#lib/components/ModelPresetField.svelte';
+  import { presetLabel } from '#lib/presets.svelte';
   import ReviewModeField from '#lib/components/ReviewModeField.svelte';
   import Status from '#lib/components/Status.svelte';
   import Notice from '#lib/components/Notice.svelte';
@@ -20,10 +22,18 @@
   let busy = $state(false);
   let showLog = $state(false);
   let showDiagnostics = $state(false);
+  let showRaw = $state(false);
+  let rerunId = $state('');
   let generation = 0;
+  let logGeneration = 0;
+  let repoLookupFor = '';
   let repository = $state<Repository>();
   let reviewMode = $state<ReviewMode | ''>('');
+  let reviewPreset = $state('');
   let now = $state(Date.now());
+  const liveJob = $derived(live.job?.id === page.params.id ? live.job : undefined);
+  let seenLiveJob = live.job;
+  let seenResync = live.resync;
   const elapsed = $derived(
     detail?.job.status === 'running' && detail.job.started_at
       ? Math.max(0, now - Date.parse(detail.job.started_at))
@@ -57,6 +67,7 @@
   const reasons: Record<string, string> = {
     rate_limit_or_server: 'rate limit or server error',
     authentication: 'key rejected',
+    quota_or_policy: 'quota or policy limit',
     not_found: 'model not found',
     timeout: 'request timed out',
     transport: 'connection failed',
@@ -65,23 +76,31 @@
   };
   const roleLabel = (role: string) => role[0].toUpperCase() + role.slice(1);
   async function loadRepository(repo: string) {
+    repoLookupFor = repo;
     try {
       const match = (await api.repos()).find((item) => item.full_name === repo);
       if (detail?.job.repo === repo) repository = match;
     } catch (cause) {
+      if (repoLookupFor === repo) repoLookupFor = '';
       if (detail?.job.repo === repo) notice.failure(errorMessage(cause));
     }
   }
   async function load(id: string) {
     const current = ++generation;
+    if (detail?.job.id !== id) {
+      detail = undefined;
+      repository = undefined;
+      repoLookupFor = '';
+      reviewMode = '';
+      reviewPreset = '';
+      rerunId = '';
+      showRaw = false;
+    }
     try {
       const result = await api.job(id, showDiagnostics);
       if (current === generation) {
-        if (detail?.job.id !== result.job.id) {
-          repository = undefined;
-          reviewMode = '';
-          if (result.job.source !== 'external') void loadRepository(result.job.repo);
-        }
+        if (!repository && repoLookupFor !== result.job.repo && result.job.source !== 'external')
+          void loadRepository(result.job.repo);
         detail = result;
         notice.state.error = '';
       }
@@ -95,35 +114,57 @@
       showLog = false;
       showDiagnostics = false;
       log = '';
+      logGeneration++;
       untrack(() => void load(id));
     }
   });
   $effect(() => {
-    if ($live.job?.id === page.params.id) void load(page.params.id!);
+    const event = liveJob;
+    const resync = live.resync;
+    if ((event && event !== seenLiveJob) || resync !== seenResync) {
+      seenLiveJob = event;
+      seenResync = resync;
+      const id = page.params.id;
+      if (id) untrack(() => void load(id));
+    }
   });
   async function action(which: 'rerun' | 'cancel') {
     if (!detail) return;
+    const jobId = detail.job.id;
     busy = true;
     try {
-      if (which === 'rerun') await api.rerun(detail.job.id, reviewMode || null);
-      else await api.cancel(detail.job.id);
+      if (which === 'rerun') {
+        const result = await api.rerun(jobId, reviewMode || null, reviewPreset || null);
+        if (page.params.id !== jobId) return;
+        rerunId = result.id;
+      } else {
+        await api.cancel(jobId);
+        if (page.params.id !== jobId) return;
+      }
       notice.success(
         which === 'rerun' ? 'A new review has been queued.' : 'The job has been cancelled.',
       );
-      await load(detail.job.id);
+      await load(jobId);
     } catch (cause) {
-      notice.failure(errorMessage(cause));
+      if (page.params.id === jobId) notice.failure(errorMessage(cause));
     } finally {
       busy = false;
     }
   }
   async function loadLog() {
     if (!detail) return;
+    const targetId = detail.job.id;
+    const current = ++logGeneration;
     try {
-      log = await api.log(detail.job.id);
-      showLog = true;
+      const text = await api.log(targetId);
+      if (current === logGeneration && detail?.job.id === targetId) {
+        log = text;
+        showLog = true;
+      }
     } catch (cause) {
-      notice.failure(errorMessage(cause));
+      if (current === logGeneration && detail?.job.id === targetId) {
+        notice.failure(errorMessage(cause));
+      }
     }
   }
   async function copyLog() {
@@ -166,19 +207,25 @@
     retry={() => void load(page.params.id!)}
   />{/if}
 {#if notice.state.message}<Notice message={notice.state.message} kind="success" />{/if}
+{#if rerunId}<p role="status" class="helper" style="margin-bottom: 12px">
+    <a class="text-link" href={`/reviews/${rerunId}`}>Open new review</a>
+  </p>{/if}
 {#if detail}
   <div class="detail-header">
     <Status status={detail.job.status} />
     <h1>{detail.job.title || 'Repository index'}</h1>
     <div class="row-meta">
       <ExternalBadge source={detail.job.source} />
-      <span>{detail.job.repo}</span>{#if detail.job.pr}<span>·</span><span>#{detail.job.pr}</span
-        >{/if}{#if detail.job.author}<span>·</span><span>Opened by {detail.job.author}</span>{/if}
+      <span>{detail.job.repo}</span>{#if detail.job.pr}<span>·</span><span>
+          #{detail.job.pr}
+        </span>{/if}{#if detail.job.author}<span>·</span><span>
+          Opened by {detail.job.author}
+        </span>{/if}
     </div>
     {#if detail.reviewed_head_sha}<p class="helper">
-        Reviewed SHA <code class="mono" title={detail.reviewed_head_sha}
-          >{detail.reviewed_head_sha.slice(0, 12)}</code
-        >
+        Reviewed SHA <code class="mono" title={detail.reviewed_head_sha}>
+          {detail.reviewed_head_sha.slice(0, 12)}
+        </code>
         {#if detail.stale === true}<span class="stale-badge">Potentially stale</span>
         {:else if detail.stale === null}<span> · Freshness unknown</span>{/if}
       </p>{/if}
@@ -218,9 +265,9 @@
       {/if}
       {#if detail.job.status === 'complete' && (detail.findings.length || detail.carried?.length)}
         <div class="actions handoff-actions">
-          <button class="button small" onclick={() => copyInstructions(detail!.instructions)}
-            ><Copy size={13} />Copy fix instructions</button
-          >
+          <button class="button small" onclick={() => copyInstructions(detail!.instructions)}>
+            <Copy size={13} />Copy fix instructions
+          </button>
           <button class="button small" onclick={downloadInstructions}>Download .md</button>
         </div>
       {/if}
@@ -229,9 +276,9 @@
           <div class="section-heading">
             <h2>
               {group.title}
-              <span class="muted" style="font-weight: 400; margin-left: 8px; font-size: 12px"
-                >{group.findings.length}{#if !group.carried && split}{' · '}{split}{/if}</span
-              >
+              <span class="muted" style="font-weight: 400; margin-left: 8px; font-size: 12px">
+                {group.findings.length}{#if !group.carried && split}{' · '}{split}{/if}
+              </span>
             </h2>
             {#if !group.carried}<span class="helper">Checked independently</span>{/if}
           </div>
@@ -240,8 +287,8 @@
               current code before making changes.
             </p>{/if}
           {#each group.findings as finding, index}<details class="finding" open={index === 0}>
-              <summary
-                ><div class="finding-top">
+              <summary>
+                <div class="finding-top">
                   <Status status={finding.severity} />
                   {#if finding.category}<span class="badge">{finding.category}</span>{/if}
                   {#if finding.html_url}<a
@@ -249,16 +296,17 @@
                       href={finding.html_url}
                       target="_blank"
                       rel="noreferrer"
-                      >{finding.file}{finding.start_line
-                        ? `:${finding.start_line}${finding.end_line > finding.start_line ? `-${finding.end_line}` : ''}`
-                        : ''}</a
                     >
-                  {:else}<span class="mono"
-                      >{finding.file}{finding.start_line ? `:${finding.start_line}` : ''}</span
-                    >{/if}
+                      {finding.file}{finding.start_line
+                        ? `:${finding.start_line}${finding.end_line > finding.start_line ? `-${finding.end_line}` : ''}`
+                        : ''}
+                    </a>
+                  {:else}<span class="mono">
+                      {finding.file}{finding.start_line ? `:${finding.start_line}` : ''}
+                    </span>{/if}
                 </div>
-                <div class="finding-title">{finding.title}<ChevronDown size={15} /></div></summary
-              >
+                <div class="finding-title">{finding.title}<ChevronDown size={15} /></div>
+              </summary>
               <p class="helper">Finding <code>{finding.id}</code></p>
               <p class="finding-body">{finding.claim || 'No additional detail.'}</p>
               {#if finding.trigger}<p class="finding-body">
@@ -282,9 +330,9 @@
                   Exact suggested change — not a tested patch
                 </p>
                 <pre class="finding-replacement">{finding.suggestion.replacement}</pre>{/if}
-              <button class="button small" onclick={() => copyInstructions(finding.prompt)}
-                ><Copy size={13} />Copy prompt</button
-              >
+              <button class="button small" onclick={() => copyInstructions(finding.prompt)}>
+                <Copy size={13} />Copy prompt
+              </button>
             </details>{:else}<p class="muted" style="font-size: 13px; padding: 20px 0">
               {['queued', 'running'].includes(detail.job.status)
                 ? 'Findings will appear after validation.'
@@ -295,9 +343,9 @@
         </section>
       {/each}
       <section class="section" aria-label="Diagnostics">
-        <button class="button small" aria-expanded={showDiagnostics} onclick={toggleDiagnostics}
-          >{showDiagnostics ? 'Hide diagnostics' : 'Show diagnostics'}</button
-        >
+        <button class="button small" aria-expanded={showDiagnostics} onclick={toggleDiagnostics}>
+          {showDiagnostics ? 'Hide diagnostics' : 'Show diagnostics'}
+        </button>
         {#if showDiagnostics}<h3 class="helper">Not validated — not reported as defects</h3>
           {#each detail.diagnostics || [] as finding}<article class="diagnostic">
               <p><strong>{finding.status}</strong> · {finding.title}</p>
@@ -309,29 +357,29 @@
           <div class="section-heading"><h2 id="usage-title">Model usage</h2></div>
           <div class="table-scroll">
             <table class="model-usage">
-              <thead
-                ><tr
-                  ><th>Role</th><th>Model</th><th>Requests</th><th>Prompt</th><th>Completion</th><th
-                    >Cached</th
-                  ></tr
-                ></thead
-              >
-              <tbody
-                >{#each detail.ledger.by_route as route}<tr
-                    ><td style="text-transform: capitalize">{route.role}</td>
-                    <td
-                      >{route.model}{#if route.effective_reasoning}<span class="muted"
-                          >@{route.effective_reasoning}</span
-                        >{/if}</td
-                    >
-                    <td class="tabular">{integer(route.requests)}</td><td class="tabular"
-                      >{integer(route.prompt_tokens)}</td
-                    >
-                    <td class="tabular">{integer(route.completion_tokens)}</td><td class="tabular"
-                      >{integer(route.cached_prompt_tokens)}</td
-                    >
-                  </tr>{/each}</tbody
-              >
+              <thead>
+                <tr>
+                  <th>Role</th><th>Model</th><th>Requests</th><th>Prompt</th><th>Completion</th><th>
+                    Cached
+                  </th>
+                </tr>
+              </thead>
+              <tbody>
+                {#each detail.ledger.by_route as route}<tr>
+                    <td style="text-transform: capitalize">{route.role}</td>
+                    <td>
+                      {route.model}{#if route.effective_reasoning}<span class="muted">
+                          @{route.effective_reasoning}
+                        </span>{/if}
+                    </td>
+                    <td class="tabular">{integer(route.requests)}</td><td class="tabular">
+                      {integer(route.prompt_tokens)}
+                    </td>
+                    <td class="tabular">{integer(route.completion_tokens)}</td><td class="tabular">
+                      {integer(route.cached_prompt_tokens)}
+                    </td>
+                  </tr>{/each}
+              </tbody>
             </table>
           </div>
         </section>{/if}
@@ -339,12 +387,14 @@
         <div class="section-heading">
           <h2>Run log</h2>
           <div class="actions">
-            {#if showLog}<button class="button small" onclick={copyLog}
-                ><Copy size={13} />Copy</button
-              ><button class="button small" onclick={loadLog}>Refresh</button>{:else}<button
+            {#if showLog}<button class="button small" onclick={copyLog}>
+                <Copy size={13} />Copy
+              </button><button class="button small" onclick={loadLog}>Refresh</button>{:else}<button
                 class="button small"
-                onclick={loadLog}>View log</button
-              >{/if}
+                onclick={loadLog}
+              >
+                View log
+              </button>{/if}
           </div>
         </div>
         {#if showLog}<textarea
@@ -356,13 +406,16 @@
             Process output, with secrets removed.
           </p>{/if}
       </section>
-      {#if detail.ledger || detail.timing || detail.stats}<details class="data-disclosure">
+      {#if detail.ledger || detail.timing || detail.stats}<details
+          class="data-disclosure"
+          ontoggle={(event) => (showRaw = event.currentTarget.open)}
+        >
           <summary>Raw report data</summary>
-          <pre>{JSON.stringify(
-              { ledger: detail.ledger, timing: detail.timing, stats: detail.stats },
-              null,
-              2,
-            )}</pre>
+          {#if showRaw}<pre>{JSON.stringify(
+                { ledger: detail.ledger, timing: detail.timing, stats: detail.stats },
+                null,
+                2,
+              )}</pre>{/if}
         </details>{/if}
     </div>
     <aside class="detail-meta" aria-label="Run details">
@@ -371,6 +424,10 @@
         {#if detail.job.kind === 'review'}<div>
             <dt>Mode</dt>
             <dd style="text-transform: capitalize">{detail.job.mode}</dd>
+          </div>{/if}
+        {#if detail.job.preset}<div>
+            <dt>Model preset</dt>
+            <dd>{presetLabel(detail.job.preset)}</dd>
           </div>{/if}
         {#if detail.strategy}<div>
             <dt>Strategy</dt>
@@ -429,8 +486,8 @@
                 {#if row.label === 'Validation' && detail.timing?.validate_p95_ms !== undefined}<span
                     class="muted"
                   >
-                    · p95 {duration(detail.timing.validate_p95_ms)}</span
-                  >{/if}
+                    · p95 {duration(detail.timing.validate_p95_ms)}
+                  </span>{/if}
               </dd>
             </div>{/each}
         </dl>{/if}
@@ -450,6 +507,11 @@
               ? detail.job.mode
               : repository?.mode || 'standard'}
           />
+          <ModelPresetField
+            id="rerun-preset"
+            repo={detail.job.source === 'installed' ? detail.job.repo : undefined}
+            bind:value={reviewPreset}
+          />
           {#if repository?.trigger === 'off'}<p class="helper">
               Reviews are off for this repository.
             </p>{/if}
@@ -460,22 +522,30 @@
             class="button"
             href={detail.job.pr_url}
             target="_blank"
-            rel="noreferrer">Pull request<ArrowUpRight size={14} /></a
-          >{/if}{#if detail.job.check_run_url}<a
+            rel="noreferrer"
+          >
+            Pull request<ArrowUpRight size={14} />
+          </a>{/if}{#if detail.job.check_run_url}<a
             class="button"
             href={detail.job.check_run_url}
             target="_blank"
-            rel="noreferrer">GitHub check<ArrowUpRight size={14} /></a
-          >{/if}{#if ['queued', 'running'].includes(detail.job.status)}<button
+            rel="noreferrer"
+          >
+            GitHub check<ArrowUpRight size={14} />
+          </a>{/if}{#if ['queued', 'running'].includes(detail.job.status)}<button
             class="button danger"
             disabled={busy}
-            onclick={() => void action('cancel')}>Cancel job<Square size={13} /></button
-          >{:else if detail.job.kind === 'review'}<button
+            onclick={() => void action('cancel')}
+          >
+            Cancel job<Square size={13} />
+          </button>{:else if detail.job.kind === 'review'}<button
             class="button"
             disabled={busy ||
               (detail.job.source !== 'external' && (!repository || repository.trigger === 'off'))}
-            onclick={() => void action('rerun')}>Re-run review<RotateCcw size={14} /></button
-          >{/if}
+            onclick={() => void action('rerun')}
+          >
+            Re-run review<RotateCcw size={14} />
+          </button>{/if}
       </div>
       <ReviewFixes
         job={detail.job}

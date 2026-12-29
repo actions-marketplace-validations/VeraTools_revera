@@ -458,7 +458,7 @@ async fn sse_ends_before_emitting_to_revoked_or_expired_sessions() {
         let mock = MockServer::start().await;
         let (_data, server) = server(&mock, runner::Runner::current().unwrap(), true).await;
         let (mut cookie, _) = administrator(&server).await;
-        let exp = chrono::Utc::now().timestamp() + 2;
+        let exp = crate::timeutil::now_unix() + 2;
         if expired {
             let mut session: auth::Session =
                 auth::verify(&server.session_key, cookie.split_once('=').unwrap().1).unwrap();
@@ -472,7 +472,7 @@ async fn sse_ends_before_emitting_to_revoked_or_expired_sessions() {
         let (url, task) = http(server.clone()).await;
         let mut response = open_events(&server, &url, &cookie).await;
         if expired {
-            while chrono::Utc::now().timestamp() < exp {
+            while crate::timeutil::now_unix() < exp {
                 tokio::time::sleep(Duration::from_millis(20)).await;
             }
         } else {
@@ -601,12 +601,20 @@ async fn review_fixture(
     mock: &MockServer,
     report: Value,
 ) -> (tempfile::TempDir, Arc<Server>, events::Job) {
+    review_fixture_exiting(mock, report, 0).await
+}
+
+async fn review_fixture_exiting(
+    mock: &MockServer,
+    report: Value,
+    exit: i32,
+) -> (tempfile::TempDir, Arc<Server>, events::Job) {
     let scratch = tempfile::tempdir().unwrap();
     let script = scratch.path().join("review.sh");
     let program = format!(
         "while [ $# -gt 0 ]; do\n\
         if [ \"$1\" = --out ]; then out=$2; shift; fi\nshift\ndone\n\
-        cat > \"$out\" <<'REPORT'\n{report}\nREPORT\n"
+        cat > \"$out\" <<'REPORT'\n{report}\nREPORT\nexit {exit}\n"
     );
     std::fs::write(&script, program).unwrap();
     let runner = runner::Runner {
@@ -754,6 +762,7 @@ async fn clean_preserves_index_identity_but_removes_review_state() {
             ".revera/vera-cache.json",
             "{\"index_key\":\"warm-identity\"}",
         ),
+        (".revera/vera-pending-key", "pending-identity"),
         (".revera/state.json", "untrusted state"),
         (".revera/other", "stale data"),
     ] {
@@ -775,6 +784,10 @@ async fn clean_preserves_index_identity_but_removes_review_state() {
         "{\"index_key\":\"warm-identity\"}"
     );
     assert_eq!(
+        std::fs::read_to_string(ws.join(".revera/vera-pending-key")).unwrap(),
+        "pending-identity"
+    );
+    assert_eq!(
         std::fs::read_to_string(ws.join(".vera/index")).unwrap(),
         "warm vectors"
     );
@@ -784,6 +797,29 @@ async fn clean_preserves_index_identity_but_removes_review_state() {
     );
     assert!(!ws.join(".revera/state.json").exists());
     assert!(!ws.join(".revera/other").exists());
+}
+
+#[tokio::test]
+async fn a_review_with_no_successful_model_call_fails_the_check_with_its_reason() {
+    let mock = MockServer::start().await;
+    let reason = "no model call succeeded; investigator stopped early: authentication failed";
+    let report = json!({"status": "failed", "reason": reason, "findings": [],
+        "publication": {"summary_comment_id": 5},
+        "plan": {"summary_markdown": format!("Review failed: {reason}")}});
+    let (data, server, current) = review_fixture_exiting(&mock, report, 1).await;
+    Mock::given(method("PATCH"))
+        .and(path("/repos/owner/repo/check-runs/100"))
+        .and(body_partial_json(json!({"conclusion": "failure",
+            "output": {"title": "Review failed", "summary": format!("Review failed: {reason}")}})))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"id": 100})))
+        .expect(1)
+        .mount(&mock)
+        .await;
+    let (running, cancel) = server.queue.lock().await.take().unwrap();
+    runner::run(server.clone(), &running, cancel).await;
+    let meta = job_metadata(data.path(), &current);
+    assert_eq!(meta["status"], "failed");
+    assert_eq!(meta["reason"], reason);
 }
 
 #[tokio::test]

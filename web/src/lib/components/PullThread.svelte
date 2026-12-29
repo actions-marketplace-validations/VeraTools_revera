@@ -14,15 +14,15 @@
     <details class="diff-context">
       <summary>Diff context</summary>
       <pre class="diff-full">{#each lines as line}<span
-            class:added={line.startsWith('+')}
-            class:removed={line.startsWith('-')}>{line || ' '}{'\n'}</span
+            class={{ added: line.startsWith('+'), removed: line.startsWith('-') }}
+            >{line || ' '}{'\n'}</span
           >{/each}</pre>
     </details>
     <pre
       class="diff-preview"
       aria-label="Last four lines of diff context">{#each lines.slice(-4) as line}<span
-          class:added={line.startsWith('+')}
-          class:removed={line.startsWith('-')}>{line || ' '}{'\n'}</span
+          class={{ added: line.startsWith('+'), removed: line.startsWith('-') }}
+          >{line || ' '}{'\n'}</span
         >{/each}</pre>
   {/if}
   <div class="replies">
@@ -34,19 +34,20 @@
 {/snippet}
 {#if thread.is_resolved}
   <details class="thread resolved" data-thread={thread.id}>
-    <summary
-      >Resolved · <span class="mono">{location}</span> · {comments.length}
-      {comments.length === 1 ? 'comment' : 'comments'}{#if thread.is_outdated}<span class="badge"
-          >Outdated</span
-        >{/if}</summary
-    >
+    <summary>
+      Resolved · <span class="mono">{location}</span> · {comments.length}
+      {comments.length === 1 ? 'comment' : 'comments'}{#if thread.is_outdated}<span class="badge">
+          Outdated
+        </span>{/if}
+    </summary>
     <div class="thread-body">{@render content()}</div>
   </details>
 {:else}
   <article class="thread" data-thread={thread.id} aria-label={`Thread on ${location}`}>
     <div class="thread-heading">
-      <span class="mono">{location}</span>{#if thread.is_outdated}<span class="badge">Outdated</span
-        >{/if}<span class="helper">Unresolved</span>
+      <span class="mono">{location}</span>{#if thread.is_outdated}<span class="badge">
+          Outdated
+        </span>{/if}<span class="helper">Unresolved</span>
     </div>
     {@render content()}
   </article>

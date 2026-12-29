@@ -1,5 +1,84 @@
 # Changelog
 
+## v0.18.3
+
+- Model presets can be set per repository: choose **Model preset** in **Repositories**, for one repository or several at once. A preset named in a comment or picked for a single review still wins. Before going back to an earlier version, set these to Default; older versions don't start with the setting. See [model presets](docs/server.md#model-presets).
+- Dashboard: the top bar shows the running Revera version on every page and links to its release notes.
+
+## v0.18.2
+
+- Validators that check findings in the same file now reuse its cached diff and system prompt, which lowers token cost on reviews with several findings per file. The first validator of a file starts a few seconds before the others.
+
+## v0.18.1
+
+- `openai-responses`: the system prompt, including repository guidance, is cached again on GPT-6.2 and later. OpenAI moved `instructions` outside the cached part of the prompt in those models, so Revera now sends it as a `developer` message at the start of `input`. Other models keep `instructions`, because some servers reject or ignore `developer` messages.
+
+## v0.18.0
+
+- Model presets: save more than one set of models under `model_presets` and choose between them. Select one with `--model-preset`, the Action's `model-preset` input, a PR comment such as `@your-app strong` or `@your-app review deep strong`, or in the dashboard. **Settings → Models** edits presets and sets which one reviews use by default. Existing configurations are unaffected. To go back to an earlier version, first set the default to Primary and remove `model_presets`; older versions reject both settings. See [model presets](docs/configuration.md#model_presets).
+- Dashboard: switching off **Use a different validator** right after adding one now removes it. Before, the switch showed off but the new validator stayed in the configuration.
+
+## v0.17.0
+
+- **Behaviour change:** a review in which every model call fails, such as with a wrong API key, now fails. Before, it was `partial`: the Action step passed under the default `fail-on: failed` and the App's check was neutral. Now the report status is `failed`, the CLI exits `1`, the Action step fails and the App's check concludes `failure`. The summary and report say why. A review stays `partial` when at least one model call succeeded or it needed none. Findings from earlier reviews are kept, and the next run reviews again. To keep the Action step from failing, set `fail-on: never`; this also covers every other review failure.
+- CLI config errors include the cause, such as the unknown field and the fields it could be.
+- A review stopped by a failed model call says why in the summary and the report (authentication, model or endpoint not found, connection, timeout, rate limit, quota) with a next step, instead of `ProviderError`.
+- Repeated dry runs list the findings still open from earlier runs instead of only counting them.
+- A local `revera review` prints each accepted finding in full: what is wrong, when it happens and the suggested remedy. Before, the terminal showed only titles.
+- `--out` is checked before the review starts, so an unusable path no longer costs a finished review.
+- Paths with spaces are read correctly for deleted, binary and mode-only changes.
+- When `api_key_env` or `github.token_env` is not a valid variable name, such as a pasted `sk-...` key, `doctor` and errors no longer print it. Errors about a `${VAR}` setting quote the placeholder, not its value.
+- Binary files and mode-only changes are listed as not checked, also when an identical review is reused. The review status is unchanged.
+- When one file has a diff larger than `review.max_diff_bytes`, validators receive the hunks around the cited lines instead of the whole file diff. Smaller diffs are sent as before.
+- When a diff exceeds `review.max_diff_bytes`, deleted files are omitted before surviving ones. Lockfiles and generated files still have the lowest priority.
+- The Action and the Docker image install [Vera 3.1.0](https://github.com/VeraTools/Vera/releases/tag/v3.1.0). Repositories with `.rst` files get one full index rebuild on their next review.
+
+## v0.16.1
+
+- The dashboard no longer sends administrators back to setup when a server that has already completed a review is restarted or reconfigured while a model connection test is stale or failing, for example while a provider is out of quota.
+- Turning **Use a different validator** off and on again keeps the validator's route instead of discarding it.
+- The fixer and the independent verifier receive each finding's ID with the finding, instead of having to match a separate list of IDs by position.
+- Review pages in the dashboard no longer show the GitHub comment's coding-agent section as raw HTML tags; the page has its own buttons for it.
+
+## v0.16.0
+
+- Validators receive the code at a finding's cited locations up front and make at most 12 tool calls, set by the new `budget.validator_max_tool_calls`. A validator that runs out without decisive evidence reports `uncertain`. In paired runs, validation used about 40% fewer requests and prompt tokens and took about a quarter less time, with no measurable loss of quality; see [the evaluation](docs/evaluation.md#bounded-validator-2026-12-25). To restore the earlier limit, set it to the value of `budget.agent_max_tool_calls`. Rechecks of earlier findings keep the full budget.
+- Existing reviews are not reused after the upgrade because the validator limit is part of the review fingerprint.
+- `eval/frozen.py` accepts the PR title and description, so replayed validators see the same intent as a normal review.
+
+## v0.15.0
+
+- Before upgrading, rename playbook skills named `general`, `other`, `data` or `cross-file`. These names are now reserved.
+- Before upgrading, write literal values for boolean and number settings. `${VAR}` now expands only in string values, so `vera.enabled: ${USE_VERA}` or `budget.retries: ${RETRIES}` no longer loads.
+- Reviews handle diff lines that look like file headers, validate inline ranges within a single hunk, and preserve recheck identity across GitHub summary updates. Delegated reviews retain usable results when a repair request fails.
+- Model clients reuse connections, bound responses and account for failed or cancelled requests. Vera and sandbox subprocesses receive a narrower environment. Credentials are redacted from logs, state and reports.
+- The App recovers interrupted checks, handles stale pull events, and rechecks fix permissions and test policy before delivery. Dashboard updates preserve unrelated settings and refresh after missed events.
+- The Action supports Linux arm64 runners and separates architecture-specific caches. Release builds strip symbols and use thin LTO.
+- The Action and container install Vera 3.0.1 (was 3.0.0). It keeps each embedding request under a size limit, so repositories with many long functions no longer lose semantic search to repeated rate-limit errors.
+- The offline scorer now requires line overlap and a keyword match when keywords are specified, and counts each additional valid defect once. Re-score earlier reports before comparing results.
+
+## v0.14.0
+
+- The Action and container image now install Vera 3.0.0 (was 2.6.0), which retires `sqlite-vec` dual storage in favor of authoritative flat SIMD vector files (index format v3), hardens ORT extraction and wrapper locking, tightens origin-bound credentials and MCP workspace roots, and improves parsing, discovery, indexing, and retrieval reliability. Existing cached indexes rebuild automatically on format mismatch.
+- Updated `rust-embed` to 8.14.0, `webpki-root-certs` to 1.0.12, and `softprops/action-gh-release` to 3.0.6.
+- Dashboard `ConfigDocument.replace()` now clears stashed API embedding tuning; finding deduplication compares unique normalized title tokens cleanly; `scripts/test-verify-release-report.sh` is now executable; and `web/scripts/browser-check.mjs` locates the tuning comment key by name.
+
+## v0.13.0
+
+- The Action and container install Vera 2.6.0. New dashboard retrieval configurations use Blink Code, a smaller on-device embedding model. Set `vera.backend: blink-code` to switch. Existing `local` and implicit YAML backends keep Potion Code. Switching models rebuilds the index.
+- Reviews with no investigation time left stay partial and cannot be reused as clean results. Repeated words in a title no longer make two distinct findings merge in one scout order.
+- Revera bounds Vera subprocess output, retains fallback notices even in long diagnostics, and rejects unrecognized search responses. File reads apply exclusions to resolved paths. The Action avoids following report symlinks and reading cache metadata from the checkout to detect updates.
+- The container and Action share the Linux Vera installer with architecture and checksum checks. Updated Rust dependencies, CI tools and the dashboard, including URL-backed filters.
+
+## v0.12.6
+
+- The Action and the container image now install Vera 2.5.0 (was 2.4.1), which refuses to overwrite an existing usable index unless `--replace` is passed.
+- Vera index and update errors now show the subcommand and actual failure or timeout (without the `--exclude` flag list crowding out the cause), note when partial embeddings were saved to `.vera.resume` on timeout, and sanitize retrieval notices in the PR summary comment. Existing `.vera` indexes without `.revera/vera-cache.json` metadata and indexes whose `vera update` reports an incompatible format or provider are rebuilt via `vera index`, unhealthy indexes are discarded for rebuild on the next fresh review (leaving the current run lexical-only), and transient update failures or health-probe timeouts keep the warm index intact.
+- OpenAI Responses requests recover from `invalid_encrypted_content` 400 errors on load-balanced multi-key endpoints by retrying the request without echoed encrypted reasoning items.
+- Provider transport now retries dropped or truncated HTTP response streams up to the configured retry limit, and route fallback handles HTTP 402 as well as gateway-wrapped HTTP 400 errors carrying upstream auth, quota, usage-policy, not-found, or rate-limit statuses.
+- Server jobs retry blobless `git checkout` up to three times (clearing stale checkout locks between attempts), and `submit_verdict` / `submit_findings` accept JSON-encoded string arrays or single strings for `counterevidence_checked`.
+- Replaced `chrono` with `time` (`RUSTSEC-2026-0543`) and refreshed repository documentation.
+
 ## v0.12.5
 
 - The dashboard's External PRs settings now have their own **External** tab in Settings. They were previously shown below every settings tab. The **External PR settings** link in Reviews opens that tab.
@@ -203,7 +282,7 @@
 
 Existing setups keep working without changes. Fix execution and external PR
 tracking are off by default, and no new GitHub permission is needed for
-reviews. See [Upgrading from 0.7.0](docs/server.md#from-070-to-080).
+reviews. See [Older upgrades (0.7.0 to 0.13.0)](docs/server.md#older-upgrades-070-to-0130).
 
 - Connected accounts: the Repositories page lists every installation of your
   GitHub App with its status (allowed, awaiting approval, permission update

@@ -18,6 +18,7 @@ use axum::{
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 use std::{
     convert::Infallible,
     sync::Arc,
@@ -102,6 +103,7 @@ pub fn router(server: Arc<Server>) -> Router<Arc<Server>> {
         .route("/api/secrets/{name}", put(secret).delete(delete_secret))
         .route("/api/settings/test", post(test))
         .route("/api/settings/models", post(models))
+        .route("/api/model-presets", get(model_presets))
         .merge(super::external::router())
         .merge(super::fixes::router())
         .merge(super::guidance::router())
@@ -112,27 +114,118 @@ pub fn router(server: Arc<Server>) -> Router<Arc<Server>> {
         .route_layer(middleware::from_fn_with_state(server, auth::guard))
 }
 
+#[derive(Clone, PartialEq, Eq)]
+pub(super) struct StageKey {
+    app_present: bool,
+    admins_empty: bool,
+    installations: usize,
+    health_generation: u64,
+    health_ok_mask: u8,
+    reviewed: bool,
+    secrets_len: usize,
+    config_hash: Option<[u8; 32]>,
+}
+
 async fn stage(server: &Server) -> &'static str {
-    if server.setup.lock().await.app.is_none() {
+    let app_present = server.setup.lock().await.app.is_some();
+    if !app_present {
         return "create_app";
     }
-    let mut dashboard = server.dashboard.lock().await;
-    if dashboard.preferences.admins.is_empty() {
-        return "sign_in";
+    // Read once, off the dashboard lock: the hash keys the cache and the same
+    // bytes feed `compute_stage` on a miss.
+    let yaml = tokio::fs::read(&server.config)
+        .await
+        .ok()
+        .and_then(|bytes| String::from_utf8(bytes).ok());
+    let config_hash = yaml
+        .as_deref()
+        .map(|yaml| Sha256::digest(yaml.as_bytes()).into());
+    let key = {
+        let dashboard = server.dashboard.lock().await;
+        if dashboard.preferences.admins.is_empty() {
+            return "sign_in";
+        }
+        if dashboard.installations == 0 {
+            return "install";
+        }
+        let mut mask = 0u8;
+        for (bit, role) in ["investigator", "validator", "embedding"]
+            .into_iter()
+            .enumerate()
+        {
+            if dashboard
+                .health
+                .get(role)
+                .is_some_and(|h| h["ok"].as_bool() == Some(true))
+            {
+                mask |= 1 << bit;
+            }
+        }
+        StageKey {
+            app_present,
+            admins_empty: false,
+            installations: dashboard.installations,
+            health_generation: dashboard.health_generation,
+            health_ok_mask: mask,
+            reviewed: record_reviewed(&dashboard, &server.settings.data_dir),
+            secrets_len: dashboard.secrets.len(),
+            config_hash,
+        }
+    };
+    if let Some((cached_key, cached_stage)) = server.stage_cache.lock().await.as_ref()
+        && *cached_key == key
+    {
+        return cached_stage;
     }
-    if dashboard.installations == 0 {
-        return "install";
+    let computed = compute_stage(server, yaml.as_deref()).await;
+    *server.stage_cache.lock().await = Some((key, computed));
+    computed
+}
+
+/// Present in the data directory once this server has completed a review.
+const REVIEWED_MARKER: &str = "setup-complete";
+
+/// A server that has finished a review is past setup. Connection tests go stale
+/// on every config or key edit and fail while a provider is down or out of
+/// quota; neither may lock an administrator out of the dashboard.
+fn has_reviewed(dashboard: &super::dashboard::Dashboard) -> bool {
+    dashboard
+        .jobs
+        .values()
+        .any(|job| job.kind == "review" && job.status == "complete")
+}
+
+/// Whether this server ever completed a review. Job history is pruned, so the
+/// answer is kept in the data directory. A failed write is retried while the
+/// history still has a completed review.
+pub(super) fn record_reviewed(
+    dashboard: &super::dashboard::Dashboard,
+    data_dir: &std::path::Path,
+) -> bool {
+    if data_dir.join(REVIEWED_MARKER).exists() {
+        return true;
     }
-    let Ok(yaml) = std::fs::read_to_string(&server.config) else {
+    if !has_reviewed(dashboard) {
+        return false;
+    }
+    if let Err(error) = crate::fsutil::write_atomic_in(data_dir, REVIEWED_MARKER, b"") {
+        tracing::warn!("could not record completed setup: {error:#}");
+    }
+    true
+}
+
+async fn compute_stage(server: &Server, yaml: Option<&str>) -> &'static str {
+    let Some(yaml) = yaml else {
         return "configure";
     };
+    let mut dashboard = server.dashboard.lock().await;
     if dashboard
-        .sync_health(&server.settings.data_dir, Some(&yaml), &server.session_key)
+        .sync_health(&server.settings.data_dir, Some(yaml), &server.session_key)
         .is_err()
     {
         return "configure";
     }
-    let Ok(config) = dashboard.validate(&yaml) else {
+    let Ok(config) = dashboard.validate(yaml) else {
         return "configure";
     };
     let roles = required_roles(&config);
@@ -151,6 +244,9 @@ async fn stage(server: &Server) -> &'static str {
         {
             return "configure";
         }
+    }
+    if record_reviewed(&dashboard, &server.settings.data_dir) {
+        return "done";
     }
     if roles.iter().any(|role| {
         dashboard
@@ -172,6 +268,15 @@ async fn session(State(server): State<Arc<Server>>, headers: HeaderMap) -> Json<
     if let Some(session) = session {
         value["user"] = json!(session.user);
         value["csrf"] = json!(session.csrf);
+        value["version"] = json!(env!("CARGO_PKG_VERSION"));
+        if let Some(app) = server.setup.lock().await.app.as_ref() {
+            value["app_name"] = json!(if app.name.is_empty() {
+                &app.slug
+            } else {
+                &app.name
+            });
+            value["app_slug"] = json!(app.slug);
+        }
     }
     output(value)
 }
@@ -234,7 +339,8 @@ async fn manifest(
         }
         path.push("settings").push("apps").push("new");
     }
-    url.query_pairs_mut().append_pair("state", token);
+    let state_param = auth::setup_nonce(&server, &headers).unwrap_or_else(|| token.to_owned());
+    url.query_pairs_mut().append_pair("state", &state_param);
     Ok(output(json!({"post_url": url.as_str(),
         "manifest": app::manifest(&server.settings.public_url, &name, query.public, query.publish_fixes)})))
 }
@@ -323,12 +429,11 @@ fn ordered(dashboard: &Dashboard) -> Vec<JobSummary> {
     jobs
 }
 
-fn history_window(jobs: &[JobSummary], cutoff: chrono::DateTime<chrono::Utc>) -> Value {
+fn history_window(jobs: &[JobSummary], cutoff: crate::timeutil::OffsetDateTime) -> Value {
     let window: Vec<_> = jobs
         .iter()
         .filter(|job| {
-            chrono::DateTime::parse_from_rfc3339(&job.queued_at)
-                .is_ok_and(|queued| queued >= cutoff)
+            crate::timeutil::parse_rfc3339(&job.queued_at).is_some_and(|queued| queued >= cutoff)
         })
         .collect();
     let reviews: Vec<_> = window.iter().filter(|job| job.kind == "review").collect();
@@ -376,7 +481,12 @@ async fn overview(State(server): State<Arc<Server>>) -> ApiResult {
     let app = server.setup.lock().await.app.clone().ok_or_else(missing)?;
     let registration = server
         .api
-        .request(reqwest::Method::GET, "/app", &app.jwt()?, None)
+        .request(
+            reqwest::Method::GET,
+            "/app",
+            &server.api.jwt_for(&app)?,
+            None,
+        )
         .await
         .ok();
     let issue_comment = registration
@@ -402,7 +512,7 @@ async fn overview(State(server): State<Arc<Server>>) -> ApiResult {
         yaml.as_deref(),
         &server.session_key,
     )?;
-    let config = yaml.and_then(|yaml| dashboard.parse(&yaml).ok());
+    let config = yaml.and_then(|yaml| dashboard.parse_active(&yaml).ok());
     let models: Vec<_> = config
         .as_ref()
         .into_iter()
@@ -421,10 +531,10 @@ async fn overview(State(server): State<Arc<Server>>) -> ApiResult {
         })
         .collect();
     let github = dashboard.github.clone();
-    let now = chrono::Utc::now();
+    let now = crate::timeutil::now_utc();
     let recent: Vec<_> = jobs.iter().take(10).cloned().collect();
-    let last_24h = history_window(&jobs, now - chrono::Duration::hours(24));
-    let last_7d = history_window(&jobs, now - chrono::Duration::days(7));
+    let last_24h = history_window(&jobs, now - crate::timeutil::Duration::hours(24));
+    let last_7d = history_window(&jobs, now - crate::timeutil::Duration::days(7));
     let history_since = jobs.last().map(|job| &job.queued_at);
     let running: Vec<_> = jobs
         .iter()
@@ -442,12 +552,7 @@ async fn overview(State(server): State<Arc<Server>>) -> ApiResult {
     if let Some(cfg) = &config
         && enabled
     {
-        let mut vera = crate::vera::VeraClient::disabled(&server.settings.data_dir);
-        vera.exe = cfg.vera.executable.clone().into();
-        version = tokio::time::timeout(Duration::from_secs(5), vera.version())
-            .await
-            .ok()
-            .and_then(Result::ok);
+        version = cached_vera_version(&cfg.vera.executable, &server.settings.data_dir).await;
     }
     Ok(output(json!({
         "app": {"name": if app.name.is_empty() { &app.slug } else { &app.name },
@@ -459,6 +564,36 @@ async fn overview(State(server): State<Arc<Server>>) -> ApiResult {
         "queue": {"running": running, "queued": queued}, "last_24h": last_24h,
         "last_7d": last_7d, "history_since": history_since, "recent": recent
     })))
+}
+
+async fn cached_vera_version(exe: &str, cwd: &std::path::Path) -> Option<String> {
+    use std::sync::OnceLock;
+    use std::time::Instant;
+    type CacheEntry = (String, Instant, Option<String>);
+    static CACHE: OnceLock<tokio::sync::Mutex<Option<CacheEntry>>> = OnceLock::new();
+    let cache = CACHE.get_or_init(|| tokio::sync::Mutex::new(None));
+    let mut guard = cache.lock().await;
+    if let Some((cached_exe, at, ver)) = guard.as_ref()
+        && cached_exe == exe
+    {
+        let ttl = if ver.is_some() {
+            Duration::from_secs(60)
+        } else {
+            Duration::from_secs(5)
+        };
+        if at.elapsed() < ttl {
+            return ver.clone();
+        }
+    }
+    let version = tokio::time::timeout(
+        Duration::from_secs(5),
+        crate::vera::VeraClient::probe_version(exe, cwd),
+    )
+    .await
+    .ok()
+    .and_then(Result::ok);
+    *guard = Some((exe.to_string(), Instant::now(), version.clone()));
+    version
 }
 
 #[derive(Default, Deserialize)]
@@ -563,10 +698,8 @@ pub(super) async fn current_review_head(
     Ok(pull["head"]["sha"].as_str().map(str::to_owned))
 }
 
-type HeadCache =
-    std::collections::HashMap<(std::path::PathBuf, String, u64), (Instant, Option<String>)>;
+pub(super) type HeadCache = std::collections::HashMap<(String, u64), (Instant, Option<String>)>;
 async fn review_stale(server: &Server, summary: &JobSummary, head: &str) -> Option<bool> {
-    static CACHE: std::sync::OnceLock<tokio::sync::Mutex<HeadCache>> = std::sync::OnceLock::new();
     if head.is_empty() {
         return None;
     }
@@ -581,14 +714,9 @@ async fn review_stale(server: &Server, summary: &JobSummary, head: &str) -> Opti
         .ok()
         .flatten();
     }
-    let key = (
-        server.settings.data_dir.clone(),
-        summary.repo.clone(),
-        summary.pr?,
-    );
-    let cache = CACHE.get_or_init(Default::default);
+    let key = (summary.repo.clone(), summary.pr?);
     {
-        let cache = cache.lock().await;
+        let cache = server.head_cache.lock().await;
         if let Some((at, live)) = cache.get(&key)
             && at.elapsed() < Duration::from_secs(30)
         {
@@ -601,7 +729,7 @@ async fn review_stale(server: &Server, summary: &JobSummary, head: &str) -> Opti
         .and_then(Result::ok)
         .flatten();
     let stale = live.as_ref().map(|live| live != head);
-    let mut cache = cache.lock().await;
+    let mut cache = server.head_cache.lock().await;
     if cache.len() >= 256 {
         cache.retain(|_, (at, _)| at.elapsed() < Duration::from_secs(30));
     }
@@ -721,10 +849,11 @@ pub(super) fn finding_detail(
         .as_ref()
         .filter(|s| s.replacement.len() <= 2000 && s.original.len() <= 40000);
     let prompt = crate::handoff::build(context, std::slice::from_ref(finding), Some(&id));
-    json!({
+    let mut detail = json!({
         "id": id,
         "defect_key": crate::handoff::text(&finding.defect_key, 500),
         "severity": finding.severity,
+        "category": crate::handoff::text(&finding.category, 100),
         "title": crate::handoff::text(&finding.title, 500),
         "claim": crate::handoff::text(&finding.claim, 4000),
         "file": crate::handoff::text(&finding.file, 1000),
@@ -742,7 +871,11 @@ pub(super) fn finding_detail(
         "reviewed_base_sha": crate::handoff::text(context.base, 80),
         "html_url": line_link(context.repo, context.head, &finding.file, finding.start_line, end),
         "prompt": prompt,
-    })
+    });
+    if !finding.category.trim().is_empty() {
+        detail["category"] = json!(crate::handoff::text(&finding.category, 64));
+    }
+    detail
 }
 
 fn diagnostic_detail(finding: &Value) -> Value {
@@ -773,9 +906,17 @@ async fn review_detail(
     let dir = dashboard::job_dir(&server.settings.data_dir, id)?;
     let path = dir.join("report.json");
     crate::fsutil::check_regular_target(&path)?;
-    let report: Option<Value> = std::fs::read(path)
-        .ok()
-        .and_then(|bytes| serde_json::from_slice(&bytes).ok());
+    let (report, report_corrupt): (Option<Value>, bool) =
+        tokio::task::spawn_blocking(move || match std::fs::read(&path) {
+            Ok(bytes) => match serde_json::from_slice::<Value>(&bytes) {
+                Ok(v) => (Some(v), false),
+                Err(_) => (None, true),
+            },
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => (None, false),
+            Err(_) => (None, true),
+        })
+        .await
+        .map_err(anyhow::Error::from)?;
     let mut value = json!({
         "job": summary,
         "findings": [],
@@ -784,6 +925,9 @@ async fn review_detail(
         "stale": null,
         "instructions": "",
     });
+    if report_corrupt {
+        value["report_error"] = json!("corrupt");
+    }
     if let Some(report) = report {
         let head = report["head"].as_str().unwrap_or("");
         let base = report["base"].as_str().unwrap_or("");
@@ -898,14 +1042,41 @@ async fn log(
     State(server): State<Arc<Server>>,
     Path(id): Path<String>,
 ) -> std::result::Result<Response, Error> {
+    const MAX_LOG_BYTES: usize = 4 * 1024 * 1024;
     summary(&server, &id).await?;
     let path = dashboard::job_dir(&server.settings.data_dir, &id)?.join("log.txt");
     crate::fsutil::check_regular_target(&path)?;
-    let text = if path.exists() {
-        std::fs::read_to_string(path)?
-    } else {
-        String::new()
-    };
+    let text = tokio::task::spawn_blocking(move || -> Result<String> {
+        use std::io::{Read, Seek, SeekFrom};
+        let mut file = match std::fs::File::open(&path) {
+            Ok(file) => file,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(String::new()),
+            Err(error) => return Err(error.into()),
+        };
+        let len = file.metadata()?.len();
+        let truncated = len > MAX_LOG_BYTES as u64;
+        if truncated {
+            file.seek(SeekFrom::Start(len - MAX_LOG_BYTES as u64))?;
+        }
+        let mut buf = Vec::new();
+        file.take(MAX_LOG_BYTES as u64).read_to_end(&mut buf)?;
+        let mut start = 0;
+        if truncated {
+            // Skip any leading UTF-8 continuation bytes from seeking mid-character.
+            while start < buf.len() && start < 3 && (buf[start] & 0xC0) == 0x80 {
+                start += 1;
+            }
+        }
+        let tail = String::from_utf8_lossy(&buf[start..]);
+        let text = if truncated {
+            format!("[log truncated; showing last 4 MiB]\n{tail}")
+        } else {
+            tail.into_owned()
+        };
+        Ok(text)
+    })
+    .await
+    .map_err(anyhow::Error::from)??;
     Ok(crate::redact::text(&text).into_owned().into_response())
 }
 
@@ -966,16 +1137,21 @@ async fn active(server: &Server, repo: &Repo) -> Result<(), Error> {
 #[serde(deny_unknown_fields)]
 struct ReviewRequest {
     mode: Option<Mode>,
+    preset: Option<String>,
 }
 async fn submit_review(
     server: &Server,
     repo: Repo,
     number: u64,
     trigger: &str,
-    mode: Option<Mode>,
+    request: ReviewRequest,
 ) -> ApiResult {
     active(server, &repo).await?;
-    let mode = mode.unwrap_or(
+    server
+        .check_preset(request.preset.as_deref())
+        .await
+        .map_err(invalid)?;
+    let mode = request.mode.unwrap_or(
         server
             .dashboard
             .lock()
@@ -1002,6 +1178,7 @@ async fn submit_review(
         trigger,
     );
     job.mode = mode;
+    job.preset = request.preset;
     let id = super::pulls::enqueue_review(server, job, &admission).await?;
     Ok(output(json!({"id": id})))
 }
@@ -1011,76 +1188,121 @@ async fn rerun(
     input: Option<Json<ReviewRequest>>,
 ) -> ApiResult {
     let job = summary(&server, &id).await?;
+    let request = input.map(|v| v.0).unwrap_or_default();
     let number = job
         .pr
         .ok_or_else(|| Error(StatusCode::CONFLICT, "not a review job".into()))?;
     // External reruns re-resolve current public metadata, including force-pushed heads.
     if job.source == super::events::Source::External {
         let url = job.pr_url.as_deref().ok_or_else(missing)?;
-        let mode = input.and_then(|v| v.0.mode).unwrap_or(job.mode);
-        return super::external::submit(&server, url, mode, "rerun")
+        let mode = request.mode.unwrap_or(job.mode);
+        return super::external::submit(&server, url, mode, request.preset, "rerun")
             .await
             .map(output)
             .map_err(|error| Error(error.status, error.message));
     }
-    let repo = repo(&server, &job.repo).await?;
-    submit_review(&server, repo, number, "rerun", input.and_then(|v| v.0.mode)).await
+    let (owner, name) = job.repo.split_once('/').ok_or_else(missing)?;
+    let (_app, repo) = server.installed_repo(owner, name).await?;
+    submit_review(&server, repo, number, "rerun", request).await
 }
 async fn cancel(State(server): State<Arc<Server>>, Path(id): Path<String>) -> ApiResult {
     let job = summary(&server, &id).await?;
     if job.terminal() {
         return Err(Error(StatusCode::CONFLICT, "job already finished".into()));
     }
-    let key = {
-        let queue = server.queue.lock().await;
-        queue
-            .pending
-            .iter()
-            .find(|(_, j)| j.id == id)
-            .map(|(k, _)| *k)
-            .or_else(|| {
-                queue
-                    .running
-                    .iter()
-                    .find(|(_, r)| r.job.id == id)
-                    .map(|(k, _)| *k)
-            })
-    };
-    if let Some(key) = key {
-        server.close(key).await?;
-    }
+    server.cancel_job_id(&id).await?;
     Ok(output(json!({"ok": true})))
 }
 
 async fn repos(State(server): State<Arc<Server>>) -> Json<Value> {
-    let dashboard = server.dashboard.lock().await;
-    let jobs = ordered(&dashboard);
+    struct RepoStats {
+        running_index: bool,
+        last_job: Option<JobSummary>,
+        last_review: Option<JobSummary>,
+        review_count: usize,
+        finding_count: u64,
+        last_complete_index: Option<String>,
+        index_complete_seen: bool,
+        index_failures: u32,
+        latest_index_failure: Option<String>,
+    }
+    let (repo_list, preferences, stats) = {
+        let dashboard = server.dashboard.lock().await;
+        let jobs = ordered(&dashboard);
+        let mut stats = std::collections::HashMap::<String, RepoStats>::new();
+        for job in jobs {
+            if job.source != super::events::Source::Installed {
+                continue;
+            }
+            let entry = stats.entry(job.repo.clone()).or_insert_with(|| RepoStats {
+                running_index: false,
+                last_job: None,
+                last_review: None,
+                review_count: 0,
+                finding_count: 0,
+                last_complete_index: None,
+                index_complete_seen: false,
+                index_failures: 0,
+                latest_index_failure: None,
+            });
+            if entry.last_job.is_none() {
+                entry.last_job = Some(job.clone());
+            }
+            if job.kind == "review" {
+                entry.review_count += 1;
+                entry.finding_count += job.findings.total;
+                if entry.last_review.is_none() {
+                    entry.last_review = Some(job);
+                }
+            } else if job.kind == "index" {
+                if job.status == "running" {
+                    entry.running_index = true;
+                }
+                if !entry.index_complete_seen {
+                    match job.status.as_str() {
+                        "complete" => {
+                            entry.index_complete_seen = true;
+                            if entry.last_complete_index.is_none() {
+                                entry.last_complete_index = job.finished_at.clone();
+                            }
+                        }
+                        "failed" | "partial" => {
+                            entry.index_failures += 1;
+                            if entry.latest_index_failure.is_none() {
+                                entry.latest_index_failure = job.finished_at.clone();
+                            }
+                        }
+                        _ => {}
+                    }
+                } else if job.status == "complete" && entry.last_complete_index.is_none() {
+                    entry.last_complete_index = job.finished_at.clone();
+                }
+            }
+        }
+        (
+            dashboard.repos.values().cloned().collect::<Vec<_>>(),
+            dashboard.preferences.clone(),
+            stats,
+        )
+    };
+    let data_dir = server.settings.data_dir.clone();
+    let names: Vec<String> = repo_list.iter().map(|r| r.repo.full_name.clone()).collect();
+    let ready_flags: Vec<bool> = tokio::task::spawn_blocking(move || {
+        names
+            .into_iter()
+            .map(|name| crate::vera::VeraClient::is_index_ready(&data_dir.join("repos").join(name)))
+            .collect()
+    })
+    .await
+    .unwrap_or_else(|_| vec![false; repo_list.len()]);
+    let now = crate::timeutil::now_utc();
     output(json!(
-        dashboard
-            .repos
-            .values()
-            .map(|info| {
-                let running = jobs.iter().any(|j| {
-                    j.repo == info.repo.full_name && j.kind == "index" && j.status == "running"
-                });
-                let ready = server
-                    .settings
-                    .data_dir
-                    .join("repos")
-                    .join(&info.repo.full_name)
-                    .join(".vera/vectors.manifest")
-                    .exists();
-                let last = jobs.iter().find(|j| j.repo == info.repo.full_name);
-                let reviews: Vec<_> = jobs
-                    .iter()
-                    .filter(|job| job.repo == info.repo.full_name && job.kind == "review")
-                    .collect();
-                let updated = jobs
-                    .iter()
-                    .find(|j| {
-                        j.repo == info.repo.full_name && j.kind == "index" && j.status == "complete"
-                    })
-                    .and_then(|j| j.finished_at.as_ref());
+        repo_list
+            .into_iter()
+            .zip(ready_flags)
+            .map(|(info, ready)| {
+                let st = stats.get(&info.repo.full_name);
+                let running = st.is_some_and(|s| s.running_index);
                 let state = if running {
                     "building"
                 } else if ready {
@@ -1089,47 +1311,57 @@ async fn repos(State(server): State<Arc<Server>>) -> Json<Value> {
                     "none"
                 };
                 let mut index = json!({"state": state});
-                if let Some(updated) = updated {
+                if let Some(updated) = st.and_then(|s| s.last_complete_index.as_ref()) {
                     index["updated_at"] = json!(updated);
                 }
-                if let Some(retry_at) = dashboard
-                    .index_retry_at(&info.repo.full_name)
-                    .filter(|at| dashboard.preferences.index_on_push && *at > chrono::Utc::now())
+                if preferences.index_on_push
+                    && let Some(s) = st
+                    && s.index_failures > 0
+                    && let Some(finished) = s
+                        .latest_index_failure
+                        .as_deref()
+                        .and_then(crate::timeutil::parse_rfc3339)
                 {
-                    index["retry_at"] = json!(retry_at.to_rfc3339());
+                    let minutes =
+                        (1..s.index_failures).fold(10i64, |delay, _| (delay * 2).min(24 * 60));
+                    let retry_at = finished + crate::timeutil::Duration::minutes(minutes);
+                    if retry_at > now {
+                        index["retry_at"] = json!(crate::timeutil::format_rfc3339(retry_at));
+                    }
                 }
                 let mut value = json!({"full_name": info.repo.full_name, "private": info.private,
             "default_branch": info.repo.default_branch,
-            "trigger": dashboard.preferences.trigger(&info.repo.full_name),
-            "mode": dashboard.preferences.mode(&info.repo.full_name),
-            "trigger_override": dashboard.preferences.repos.get(&info.repo.full_name)
+            "trigger": preferences.trigger(&info.repo.full_name),
+            "mode": preferences.mode(&info.repo.full_name),
+            "trigger_override": preferences.repos.get(&info.repo.full_name)
                 .and_then(|r| r.trigger),
-            "mode_override": dashboard.preferences.repos.get(&info.repo.full_name)
+            "mode_override": preferences.repos.get(&info.repo.full_name)
                 .and_then(|r| r.mode),
-            "guidance": dashboard.preferences.repos.get(&info.repo.full_name)
+            "preset_override": preferences.repos.get(&info.repo.full_name)
+                .and_then(|r| r.preset.as_ref()),
+            "guidance": preferences.repos.get(&info.repo.full_name)
                 .and_then(|r| r.guidance),
-            "has_notes": dashboard.preferences.repos.get(&info.repo.full_name)
+            "has_notes": preferences.repos.get(&info.repo.full_name)
                 .is_some_and(|r| r.notes.is_some()),
             "has_override": info.has_override, "index": index, "html_url": info.html_url,
-            "review_count": reviews.len(),
-            "finding_count": reviews.iter().map(|job| job.findings.total).sum::<u64>()});
+            "review_count": st.map_or(0, |s| s.review_count),
+            "finding_count": st.map_or(0, |s| s.finding_count)});
                 if let Some(pushed_at) = info
                     .repo
                     .pushed_at
                     .parse::<i64>()
                     .ok()
-                    .and_then(|seconds| chrono::DateTime::from_timestamp(seconds, 0))
+                    .and_then(crate::timeutil::from_unix_secs)
                 {
-                    value["pushed_at"] =
-                        json!(pushed_at.to_rfc3339_opts(chrono::SecondsFormat::Secs, true));
+                    value["pushed_at"] = json!(crate::timeutil::format_rfc3339_secs_z(pushed_at));
                 }
                 if let Some(open_prs) = info.open_prs {
                     value["open_prs"] = json!(open_prs);
                 }
-                if let Some(last) = last {
+                if let Some(last) = st.and_then(|s| s.last_job.as_ref()) {
                     value["last_job"] = json!(last);
                 }
-                if let Some(review) = reviews.first() {
+                if let Some(review) = st.and_then(|s| s.last_review.as_ref()) {
                     value["last_review"] = json!(review);
                 }
                 value
@@ -1144,6 +1376,8 @@ struct RepoSettings {
     trigger: Option<Option<Trigger>>,
     #[serde(deserialize_with = "nullable")]
     mode: Option<Option<Mode>>,
+    #[serde(deserialize_with = "nullable")]
+    preset: Option<Option<String>>,
     #[serde(deserialize_with = "nullable")]
     guidance: Option<Option<crate::config::GuidanceMode>>,
     #[serde(deserialize_with = "nullable")]
@@ -1166,6 +1400,8 @@ struct BulkRepoSettings {
     trigger: Option<Option<Trigger>>,
     #[serde(deserialize_with = "nullable")]
     mode: Option<Option<Mode>>,
+    #[serde(deserialize_with = "nullable")]
+    preset: Option<Option<String>>,
 }
 
 async fn bulk_repo_settings(
@@ -1175,9 +1411,15 @@ async fn bulk_repo_settings(
     if input.repos.is_empty() || input.repos.len() > 1000 {
         return Err(invalid(anyhow::anyhow!("repos must contain 1–1000 names")));
     }
-    if input.trigger.is_none() && input.mode.is_none() {
-        return Err(invalid(anyhow::anyhow!("trigger or mode is required")));
+    if input.trigger.is_none() && input.mode.is_none() && input.preset.is_none() {
+        return Err(invalid(anyhow::anyhow!(
+            "trigger, mode or preset is required"
+        )));
     }
+    server
+        .check_preset(input.preset.as_ref().and_then(Option::as_deref))
+        .await
+        .map_err(invalid)?;
     let mut dashboard = server.dashboard.lock().await;
     if input
         .repos
@@ -1195,6 +1437,9 @@ async fn bulk_repo_settings(
         }
         if let Some(mode) = input.mode {
             settings.mode = mode;
+        }
+        if let Some(preset) = &input.preset {
+            settings.preset.clone_from(preset);
         }
     }
     dashboard::write_preferences(&server.settings.data_dir, &preferences)?;
@@ -1226,6 +1471,10 @@ async fn repo_settings(
     let notes = input.notes.map(normalize_notes).transpose()?;
     let full_name = format!("{owner}/{name}");
     repo(&server, &full_name).await?;
+    server
+        .check_preset(input.preset.as_ref().and_then(Option::as_deref))
+        .await
+        .map_err(invalid)?;
     let mut dashboard = server.dashboard.lock().await;
     let mut preferences = dashboard.preferences.clone();
     let settings = preferences.repos.entry(full_name).or_default();
@@ -1236,6 +1485,9 @@ async fn repo_settings(
     }
     if let Some(mode) = input.mode {
         settings.mode = mode;
+    }
+    if let Some(preset) = input.preset {
+        settings.preset = preset;
     }
     if let Some(guidance) = input.guidance {
         settings.guidance = guidance;
@@ -1256,15 +1508,20 @@ async fn index(
     active(&server, &repo).await?;
     let job = Job::new(repo, Kind::Index, "manual");
     let id = job.id.clone();
-    server.enqueue(job).await;
+    let enqueued = server.enqueue_inner(job, None).await;
+    if !enqueued && !server.dashboard.lock().await.jobs.contains_key(&id) {
+        return Err(Error(
+            StatusCode::CONFLICT,
+            "index job could not be queued".into(),
+        ));
+    }
     Ok(output(json!({"id": id})))
 }
 async fn pulls(
     State(server): State<Arc<Server>>,
     Path((owner, name)): Path<(String, String)>,
 ) -> ApiResult {
-    let repo = repo(&server, &format!("{owner}/{name}")).await?;
-    let app = server.setup.lock().await.app.clone().ok_or_else(missing)?;
+    let (app, repo) = server.installed_repo(&owner, &name).await?;
     let token = server
         .api
         .installation_token(
@@ -1290,10 +1547,11 @@ async fn pulls(
                 let mut value = json!({"number": pr["number"], "title": pr["title"],
             "author": pr["user"]["login"], "draft": pr["draft"],
             "head_sha": pr["head"]["sha"], "updated_at": pr["updated_at"]});
-                if let Some(last) = jobs
-                    .iter()
-                    .find(|j| j.repo == repo.full_name && j.pr == pr["number"].as_u64())
-                {
+                if let Some(last) = jobs.iter().find(|j| {
+                    j.source == super::events::Source::Installed
+                        && j.repo == repo.full_name
+                        && j.pr == pr["number"].as_u64()
+                }) {
                     value["last_job"] = json!(last);
                 }
                 value
@@ -1306,13 +1564,13 @@ async fn review(
     Path((owner, name, number)): Path<(String, String, u64)>,
     input: Option<Json<ReviewRequest>>,
 ) -> ApiResult {
-    let repo = repo(&server, &format!("{owner}/{name}")).await?;
+    let (_app, repo) = server.installed_repo(&owner, &name).await?;
     submit_review(
         &server,
         repo,
         number,
         "manual",
-        input.and_then(|v| v.0.mode),
+        input.map(|v| v.0).unwrap_or_default(),
     )
     .await
 }
@@ -1320,22 +1578,26 @@ async fn review(
 async fn settings(State(server): State<Arc<Server>>) -> ApiResult {
     let yaml = server.config_yaml()?.unwrap_or_default();
     let dashboard = server.dashboard.lock().await;
-    let mut preferences = dashboard.preferences.clone();
+    let preferences = dashboard.preferences.clone();
+    let mut effective_allowed_owners = preferences.allowed_owners.clone();
+    let mut env_allowed_owners = Vec::new();
     for owner in &server.allowed {
         let id = preferences
             .owner_accounts
             .get(&owner.to_ascii_lowercase())
             .copied();
         if preferences.owner_allowed(owner, id, true)
-            && !preferences
-                .allowed_owners
+            && !effective_allowed_owners
                 .iter()
                 .any(|v| v.eq_ignore_ascii_case(owner))
         {
-            preferences.allowed_owners.push(owner.clone());
+            effective_allowed_owners.push(owner.clone());
+            env_allowed_owners.push(owner.clone());
         }
     }
     Ok(output(json!({"yaml": yaml, "server": preferences,
+        "effective_allowed_owners": effective_allowed_owners,
+        "env_allowed_owners": env_allowed_owners,
         "secrets": dashboard.secret_status(&yaml),
         "referenced_env": Dashboard::referenced(&yaml)})))
 }
@@ -1345,7 +1607,7 @@ struct Yaml {
 }
 async fn config(State(server): State<Arc<Server>>, Json(input): Json<Yaml>) -> ApiResult {
     let mut dashboard = server.dashboard.lock().await;
-    dashboard.validate(&input.yaml).map_err(invalid)?;
+    dashboard.validate_all(&input.yaml).map_err(invalid)?;
     let first = server.config_yaml()?.is_none();
     crate::fsutil::write_output(
         &server.settings.data_dir,
@@ -1358,6 +1620,7 @@ async fn config(State(server): State<Arc<Server>>, Json(input): Json<Yaml>) -> A
         &server.session_key,
     )?;
     drop(dashboard);
+    *server.stage_cache.lock().await = None;
     if first {
         tokio::spawn(async move {
             if let Err(error) = super::reconcile::once(&server).await {
@@ -1370,31 +1633,122 @@ async fn config(State(server): State<Arc<Server>>, Json(input): Json<Yaml>) -> A
     }
     Ok(output(json!({"ok": true})))
 }
+#[derive(Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+struct ServerSettingsInput {
+    admins: Option<Vec<String>>,
+    allowed_owners: Option<Vec<String>>,
+    owner_accounts: std::collections::BTreeMap<String, u64>,
+    revoked_owners: Vec<String>,
+    revoked_owner_ids: std::collections::BTreeSet<u64>,
+    default_trigger: Option<dashboard::Trigger>,
+    default_mode: Option<dashboard::Mode>,
+    #[serde(deserialize_with = "nullable")]
+    default_preset: Option<Option<String>>,
+    default_enabled: Option<bool>,
+    repos: Option<std::collections::BTreeMap<String, dashboard::RepoPreference>>,
+    review_drafts: Option<bool>,
+    index_on_push: Option<bool>,
+    skip_authors: Option<Vec<String>>,
+    external: Option<super::external::Policy>,
+    fixes: Option<super::fixes::Policy>,
+}
 async fn server_settings(
     State(server): State<Arc<Server>>,
-    Json(mut input): Json<Preferences>,
+    Json(mut payload): Json<ServerSettingsInput>,
 ) -> ApiResult {
-    input.external.validate().map_err(invalid)?;
-    input.fixes.validate().map_err(invalid)?;
-    if input.admins.iter().any(|name| name.trim().is_empty()) {
+    if let Some(external) = &payload.external {
+        external.validate().map_err(invalid)?;
+    }
+    if let Some(fixes) = &payload.fixes {
+        fixes.validate().map_err(invalid)?;
+    }
+    if payload.admins.as_ref().is_some_and(Vec::is_empty) {
+        return Err(Error(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "at least one administrator login is required".into(),
+        ));
+    }
+    if payload
+        .admins
+        .as_ref()
+        .is_some_and(|admins| admins.iter().any(|name| name.trim().is_empty()))
+    {
         return Err(Error(
             StatusCode::UNPROCESSABLE_ENTITY,
             "administrator logins must not be blank".into(),
         ));
     }
-    for (name, settings) in &mut input.repos {
-        let value = json!({"id": 1, "full_name": name});
-        Repo::parse(&value, 1).map_err(invalid)?;
-        settings.notes = normalize_notes(settings.notes.take())?;
+    if let Some(preset) = &payload.default_preset
+        && *preset != server.dashboard.lock().await.preferences.default_preset
+    {
+        server
+            .check_preset(preset.as_deref())
+            .await
+            .map_err(invalid)?;
+    }
+    if let Some(repos) = &mut payload.repos {
+        for (name, settings) in repos {
+            let value = json!({"id": 1, "full_name": name});
+            Repo::parse(&value, 1).map_err(invalid)?;
+            settings.notes = normalize_notes(settings.notes.take())?;
+            let saved = server
+                .dashboard
+                .lock()
+                .await
+                .preferences
+                .repos
+                .get(name)
+                .and_then(|repo| repo.preset.clone());
+            // A saved name may have left the configuration since.
+            if settings.preset != saved {
+                server
+                    .check_preset(settings.preset.as_deref())
+                    .await
+                    .map_err(invalid)?;
+            }
+        }
     }
     let _guard = server.reconcile_lock.lock().await;
     let mut dashboard = server.dashboard.lock().await;
-    // Older dashboard clients do not know identity/revocation fields. A normal
-    // settings save must not erase them and implicitly re-authorize an owner.
+    // Older dashboard clients do not know identity/revocation fields, and newer
+    // clients send only Review/Access fields so concurrent external, fix, and
+    // per-repository settings cannot be silently clobbered on save.
     let previous = dashboard.preferences.clone();
-    input.owner_accounts = previous.owner_accounts.clone();
-    input.revoked_owners = previous.revoked_owners.clone();
-    input.revoked_owner_ids = previous.revoked_owner_ids.clone();
+    let default_trigger = payload.default_trigger.unwrap_or_else(|| {
+        if payload.default_enabled == Some(false) {
+            dashboard::Trigger::Off
+        } else if payload.default_enabled == Some(true) {
+            dashboard::Trigger::Mention
+        } else {
+            previous.default_trigger
+        }
+    });
+    let mut input = Preferences {
+        admins: payload.admins.unwrap_or_else(|| previous.admins.clone()),
+        allowed_owners: payload
+            .allowed_owners
+            .unwrap_or_else(|| previous.allowed_owners.clone()),
+        owner_accounts: previous.owner_accounts.clone(),
+        revoked_owners: previous.revoked_owners.clone(),
+        revoked_owner_ids: previous.revoked_owner_ids.clone(),
+        default_trigger,
+        default_mode: payload.default_mode.unwrap_or(previous.default_mode),
+        default_preset: payload
+            .default_preset
+            .unwrap_or_else(|| previous.default_preset.clone())
+            .filter(|name| name != crate::config::PRIMARY_MODELS),
+        repos: payload.repos.unwrap_or_else(|| previous.repos.clone()),
+        review_drafts: payload.review_drafts.unwrap_or(previous.review_drafts),
+        index_on_push: payload.index_on_push.unwrap_or(previous.index_on_push),
+        skip_authors: payload
+            .skip_authors
+            .unwrap_or_else(|| previous.skip_authors.clone()),
+        external: payload
+            .external
+            .unwrap_or_else(|| previous.external.clone()),
+        fixes: payload.fixes.unwrap_or_else(|| previous.fixes.clone()),
+    };
     let removed: Vec<_> = previous
         .allowed_owners
         .iter()
@@ -1442,7 +1796,20 @@ async fn server_settings(
     }
     dashboard::write_preferences(&server.settings.data_dir, &input)?;
     dashboard.preferences = input;
+    let default_changed = dashboard.preferences.default_preset != previous.default_preset;
+    if default_changed {
+        // Connection tests cover the default models, so they start over.
+        let yaml = server.config_yaml()?;
+        dashboard.sync_health(
+            &server.settings.data_dir,
+            yaml.as_deref(),
+            &server.session_key,
+        )?;
+    }
     drop(dashboard);
+    if default_changed {
+        *server.stage_cache.lock().await = None;
+    }
     if !removed.is_empty() || !added.is_empty() {
         let app = server.setup.lock().await.app.clone();
         if let Some(app) = app {
@@ -1473,7 +1840,9 @@ async fn change_secret(server: &Server, name: String, value: Option<String>) -> 
         })
         .map(|c| c.github.token_env)
         .unwrap_or_else(|_| "GITHUB_TOKEN".into());
-    dashboard::secret_name(&name, &token_env).map_err(invalid)?;
+    if value.is_some() || !dashboard.secrets.contains_key(&name) {
+        dashboard::secret_name(&name, &token_env).map_err(invalid)?;
+    }
     let mut secrets = dashboard.secrets.clone();
     if let Some(value) = value {
         if value.trim().is_empty() {
@@ -1506,6 +1875,8 @@ async fn change_secret(server: &Server, name: String, value: Option<String>) -> 
     } else {
         "missing"
     };
+    drop(dashboard);
+    *server.stage_cache.lock().await = None;
     Ok(output(
         json!({"name": name, "source": source, "environment": environment}),
     ))
@@ -1521,10 +1892,29 @@ async fn delete_secret(State(server): State<Arc<Server>>, Path(name): Path<Strin
     change_secret(&server, name, None).await
 }
 
+/// Preset names for review menus; empty when the configuration has none.
+async fn model_presets(State(server): State<Arc<Server>>) -> Json<Value> {
+    let presets = server.model_presets().await;
+    let preferences = server.dashboard.lock().await.preferences.clone();
+    let default = preferences
+        .default_preset
+        .filter(|name| presets.contains(name))
+        .unwrap_or_else(|| crate::config::PRIMARY_MODELS.into());
+    let repos: std::collections::BTreeMap<_, _> = preferences
+        .repos
+        .into_iter()
+        .filter_map(|(repo, settings)| Some((repo, settings.preset?)))
+        .filter(|(_, name)| presets.contains(name))
+        .collect();
+    output(json!({"presets": presets, "default": default, "repos": repos}))
+}
+
 #[derive(Deserialize)]
 struct Role {
     role: String,
     fallback: Option<usize>,
+    /// Model preset to use; `None` follows the server's default.
+    preset: Option<String>,
 }
 enum Probe {
     Model(crate::config::ModelRoute, String),
@@ -1623,6 +2013,7 @@ pub(super) async fn test_untested(server: &Server) {
         let role = Role {
             role: role.into(),
             fallback: None,
+            preset: None,
         };
         if let Err(Error(_, error)) = run_test(server, role).await {
             tracing::warn!("automatic model test: {error}");
@@ -1639,6 +2030,19 @@ fn required_roles(config: &crate::config::Config) -> Vec<&'static str> {
         roles.push("embedding");
     }
     roles
+}
+
+fn selected_models(
+    dashboard: &Dashboard,
+    yaml: &str,
+    preset: Option<&str>,
+) -> Result<crate::config::Config> {
+    let Some(preset) = preset else {
+        return dashboard.parse_active(yaml);
+    };
+    let mut config = dashboard.parse(yaml)?;
+    config.apply_model_preset(preset)?;
+    Ok(config)
 }
 
 async fn run_test(server: &Server, input: Role) -> Result<Value, Error> {
@@ -1658,7 +2062,7 @@ async fn run_test(server: &Server, input: Role) -> Result<Value, Error> {
         ));
     }
     let start = Instant::now();
-    let (generation, model, started, prepared) = {
+    let (generation, model, started, prepared, in_use) = {
         let mut dashboard = server.dashboard.lock().await;
         let yaml = server.config_yaml()?;
         dashboard.sync_health(
@@ -1666,9 +2070,19 @@ async fn run_test(server: &Server, input: Role) -> Result<Value, Error> {
             yaml.as_deref(),
             &server.session_key,
         )?;
+        // Health describes the models reviews use by default, so testing any
+        // other preset must not change it. Embeddings are not part of a preset.
+        let in_use = input.role == "embedding"
+            || input.preset.as_deref().is_none_or(|preset| {
+                let default = yaml
+                    .as_deref()
+                    .and_then(|yaml| dashboard.parse(yaml).ok())
+                    .and_then(|config| dashboard.active_preset(&config));
+                preset == default.as_deref().unwrap_or(crate::config::PRIMARY_MODELS)
+            });
         let config = yaml
             .context("models are not configured yet")
-            .and_then(|yaml| dashboard.parse(&yaml));
+            .and_then(|yaml| selected_models(&dashboard, &yaml, input.preset.as_deref()));
         let config = if let Some(index) = input.fallback {
             let mut config = config.map_err(invalid)?;
             config.check_trust(true).map_err(invalid)?;
@@ -1712,7 +2126,7 @@ async fn run_test(server: &Server, input: Role) -> Result<Value, Error> {
         };
         let prepared = config.and_then(|config| probe(&config, &dashboard, probe_role));
         let mut roles = Vec::new();
-        if input.fallback.is_none() {
+        if input.fallback.is_none() && in_use {
             roles.push(input.role.clone());
             if input.role == "investigator" && inherited {
                 roles.push("validator".into());
@@ -1726,7 +2140,13 @@ async fn run_test(server: &Server, input: Role) -> Result<Value, Error> {
                 (role, *seq)
             })
             .collect();
-        (dashboard.health_generation, model, started, prepared)
+        (
+            dashboard.health_generation,
+            model,
+            started,
+            prepared,
+            in_use,
+        )
     };
     let result = match prepared {
         Ok(probe) => tokio::time::timeout(Duration::from_secs(60), probe.test()).await,
@@ -1748,13 +2168,13 @@ async fn run_test(server: &Server, input: Role) -> Result<Value, Error> {
         }
     };
     // Optional fallback probes never replace primary health or complete setup.
-    if input.fallback.is_some() {
+    if input.fallback.is_some() || !in_use {
         return Ok(value);
     }
     let mut health = value.clone();
     health["role"] = json!(input.role);
     health["model"] = json!(model.unwrap_or_default());
-    health["checked_at"] = json!(chrono::Utc::now().to_rfc3339());
+    health["checked_at"] = json!(crate::timeutil::now_rfc3339());
     let mut dashboard = server.dashboard.lock().await;
     let yaml = server.config_yaml()?;
     dashboard.sync_health(
@@ -1775,6 +2195,8 @@ async fn run_test(server: &Server, input: Role) -> Result<Value, Error> {
         }
         if changed {
             dashboard.persist_health(&server.settings.data_dir)?;
+            drop(dashboard);
+            *server.stage_cache.lock().await = None;
         }
     }
     Ok(value)
@@ -1782,7 +2204,9 @@ async fn run_test(server: &Server, input: Role) -> Result<Value, Error> {
 async fn models(State(server): State<Arc<Server>>, Json(input): Json<Role>) -> ApiResult {
     let prepared = {
         let dashboard = server.dashboard.lock().await;
-        let config = dashboard.parse(&std::fs::read_to_string(&server.config)?)?;
+        let yaml = std::fs::read_to_string(&server.config)?;
+        let config =
+            selected_models(&dashboard, &yaml, input.preset.as_deref()).map_err(invalid)?;
         probe(&config, &dashboard, &input.role).map_err(invalid)?
     };
     let models = prepared.models().await.map_err(invalid)?;
@@ -1792,41 +2216,46 @@ async fn models(State(server): State<Arc<Server>>, Json(input): Json<Role>) -> A
 async fn events(
     State(server): State<Arc<Server>>,
     axum::Extension(session): axum::Extension<auth::Session>,
-) -> Sse<impl futures::Stream<Item = Result<Event, Infallible>>> {
+) -> Sse<impl futures_util::Stream<Item = Result<Event, Infallible>>> {
     let state = (
         server.events.subscribe(),
         server.stopping.subscribe(),
         server,
         session,
     );
-    let stream = futures::stream::unfold(
+    let stream = futures_util::stream::unfold(
         state,
         |(mut rx, mut stopping, server, session)| async move {
-            loop {
-                if *stopping.borrow() {
-                    return None;
+            if *stopping.borrow() {
+                return None;
+            }
+            let received = tokio::select! {
+                biased;
+                _ = stopping.changed() => return None,
+                received = rx.recv() => received,
+            };
+            let dashboard = server.dashboard.lock().await;
+            if session.exp <= crate::timeutil::now_unix()
+                || session.epoch < auth::min_session_epoch(&server, &session.user.login)
+                || !dashboard.preferences.admin(&session.user.login)
+            {
+                return None;
+            }
+            drop(dashboard);
+            match received {
+                Ok((name, mut value)) => {
+                    crate::redact::json(&mut value);
+                    let event = Event::default().event(name).json_data(value).unwrap();
+                    Some((Ok(event), (rx, stopping, server, session)))
                 }
-                let received = tokio::select! {
-                    biased;
-                    _ = stopping.changed() => return None,
-                    received = rx.recv() => received,
-                };
-                match received {
-                    Ok((name, mut value)) => {
-                        let dashboard = server.dashboard.lock().await;
-                        if session.exp <= chrono::Utc::now().timestamp()
-                            || !dashboard.preferences.admin(&session.user.login)
-                        {
-                            return None;
-                        }
-                        drop(dashboard);
-                        crate::redact::json(&mut value);
-                        let event = Event::default().event(name).json_data(value).unwrap();
-                        return Some((Ok(event), (rx, stopping, server, session)));
-                    }
-                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
-                    Err(_) => return None,
+                Err(tokio::sync::broadcast::error::RecvError::Lagged(lagged)) => {
+                    let event = Event::default()
+                        .event("resync")
+                        .json_data(json!({"lagged": lagged}))
+                        .unwrap();
+                    Some((Ok(event), (rx, stopping, server, session)))
                 }
+                Err(_) => None,
             }
         },
     );

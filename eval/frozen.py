@@ -4,7 +4,8 @@ several arms so validator-side differences are not confounded by
 investigator variance.
 
   eval/frozen.py --candidates REPORT.json --repo REPO --base REV --head REV \
-      --out DIR [--truth TRUTH.json] [--allow-config-diff] ARM.yaml [ARM.yaml ...]
+      --out DIR [--truth TRUTH.json] [--title TITLE] [--body-file FILE] \
+      [--allow-config-diff] ARM.yaml [ARM.yaml ...]
 
 REPORT.json must come from a `review.validate: false` run (its findings are
 unvalidated candidates). Each arm config is used as-is except that its
@@ -159,13 +160,25 @@ def score(findings, truth, min_sev, candidate_fixes):
             "false_below_threshold",
             "failures",
             "high_impact_missed",
+            "deduplicated",
             "unlabeled",
             "fix_published",
             "unsafe_fix_published",
         )
     }
     cases = []
+    retained = {f.get("defect_key") for f in findings if not f.get("duplicate_of")}
+    suppressed = set()
     for f in findings:
+        if f.get("duplicate_of"):
+            s["deduplicated"] += 1
+            key = f.get("defect_key")
+            if key not in retained and key not in suppressed:
+                suppressed.add(key)
+                label = truth.get(key, {})
+                if label.get("label") == "true" and label.get("high_impact"):
+                    s["high_impact_missed"] += 1
+            continue
         label = truth.get(f.get("defect_key"))
         st = f.get("validation_status")
         rationale = f.get("rationale") or ""
@@ -224,6 +237,8 @@ def main():
     ap.add_argument("--head", default="HEAD")
     ap.add_argument("--out", required=True)
     ap.add_argument("--truth")
+    ap.add_argument("--title", help="PR title shown to the validator as the stated intent")
+    ap.add_argument("--body-file", help="PR description shown to the validator")
     ap.add_argument(
         "--allow-config-diff",
         action="store_true",
@@ -251,6 +266,11 @@ def main():
         if bad:
             sys.exit(f"truth entries must be objects with label 'true' or 'false': {bad}")
     a.out = os.path.abspath(a.out)
+    intent = []
+    if a.title:
+        intent += [f"--title={a.title}"]
+    if a.body_file:
+        intent += ["--body-file", os.path.abspath(a.body_file)]
     src = os.path.realpath(a.repo)
     base_oid, head_oid = git_oid(src, a.base), git_oid(src, a.head)
 
@@ -335,6 +355,8 @@ def main():
         "candidates": len(frozen),
         "candidate_digest": want,
         "candidate_payload_sha256": payload,
+        "title": a.title,
+        "body_sha256": sha256_file(a.body_file) if a.body_file else None,
         "truth_sha256": sha256_file(a.truth) if a.truth else None,
         "config_differences": config_diff,
         "arms": {},
@@ -399,6 +421,7 @@ def main():
                 "--force",
                 "--out",
                 report_path,
+                *intent,
             ],
             stdout=subprocess.DEVNULL,
             stderr=open(os.path.join(a.out, f"{name}.stderr.log"), "w"),
@@ -439,6 +462,7 @@ def main():
                 1
                 for f in rep["findings"]
                 if f.get("validation_status") == "accepted"
+                and not f.get("duplicate_of")
                 and SEVERITY_RANK.get(f.get("severity"), -1) >= SEVERITY_RANK[min_sev]
             ),
             "candidate_digest": got,

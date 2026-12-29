@@ -111,6 +111,7 @@ async fn external_resolve_private_missing_closed_and_size_cap_never_write() {
             &server,
             "https://github.com/community/project/pull/7",
             dashboard::Mode::Quick,
+            None,
             "manual",
         )
         .await
@@ -428,10 +429,16 @@ async fn external_tracking_discover_choose_ignore_etag_close_untrack_and_caps() 
 
 #[tokio::test]
 async fn external_rate_limits_back_off_and_persist() {
-    for (status, retry, remaining) in [
-        (429, Some("120"), false),
-        (403, None, true),
-        (403, None, false),
+    for (status, retry, remaining, body) in [
+        (429, Some("120"), false, ""),
+        (403, None, true, ""),
+        (403, None, false, r#"{"message":"API rate limit exceeded"}"#),
+        (
+            403,
+            None,
+            false,
+            r#"{"message":"You have triggered an abuse detection mechanism."}"#,
+        ),
     ] {
         let mock = MockServer::start().await;
         no_writes(&mock).await;
@@ -445,8 +452,11 @@ async fn external_rate_limits_back_off_and_persist() {
                 .insert_header("x-ratelimit-remaining", "0")
                 .insert_header(
                     "x-ratelimit-reset",
-                    (chrono::Utc::now().timestamp() + 180).to_string(),
+                    (crate::timeutil::now_unix() + 180).to_string(),
                 );
+        }
+        if !body.is_empty() {
+            response = response.set_body_string(body);
         }
         Mock::given(method("GET"))
             .respond_with(response)
@@ -458,6 +468,7 @@ async fn external_rate_limits_back_off_and_persist() {
                 &server,
                 "https://github.com/community/project/pull/7",
                 dashboard::Mode::Standard,
+                None,
                 "manual",
             )
             .await
@@ -465,9 +476,35 @@ async fn external_rate_limits_back_off_and_persist() {
             assert_eq!(error.status, 429);
             assert!(error.retry_after.unwrap() >= 59);
         }
-        assert!(
-            external::Store::load(data.path()).unwrap().retry_at > chrono::Utc::now().timestamp()
-        );
+        assert!(external::Store::load(data.path()).unwrap().retry_at > crate::timeutil::now_unix());
+    }
+    // A non-rate-limit 403 (e.g. DMCA takedown or an abuse-report restriction)
+    // maps to per-repo 422 without global lockout.
+    for message in [
+        "Repository access blocked",
+        "Repository access disabled due to abuse reports",
+    ] {
+        let mock = MockServer::start().await;
+        no_writes(&mock).await;
+        let (data, server) = server(&mock, runner::Runner::current().unwrap(), true).await;
+        Mock::given(method("GET"))
+            .respond_with(ResponseTemplate::new(403).set_body_json(json!({"message": message})))
+            .expect(1)
+            .mount(&mock)
+            .await;
+        let error = external::submit(
+            &server,
+            "https://github.com/community/project/pull/7",
+            dashboard::Mode::Standard,
+            None,
+            "manual",
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(error.status, 422, "{message}");
+        assert!(error.retry_after.is_none());
+        assert_eq!(server.external.lock().await.retry_at, 0);
+        assert_eq!(external::Store::load(data.path()).unwrap().retry_at, 0);
     }
 }
 
@@ -533,9 +570,15 @@ async fn external_hourly_and_tracking_caps_persist_and_retry_without_losing_head
     server.external.lock().await.tracked.clear();
     assert_eq!(request().send().await.unwrap().status(), 200);
     // A manual review consumes the shared external admission allowance.
-    external::submit(&server, &selection.url, dashboard::Mode::Quick, "manual")
-        .await
-        .unwrap();
+    external::submit(
+        &server,
+        &selection.url,
+        dashboard::Mode::Quick,
+        None,
+        "manual",
+    )
+    .await
+    .unwrap();
     let response = client
         .post(format!("{url}/api/external/reviews"))
         .header("Cookie", &cookie)
@@ -569,7 +612,7 @@ async fn external_hourly_and_tracking_caps_persist_and_retry_without_losing_head
     // Expired admissions are removed; the initial head is still due for review.
     {
         let mut store = server.external.lock().await;
-        store.admissions[0] = chrono::Utc::now().timestamp() - 3601;
+        store.admissions[0] = crate::timeutil::now_unix() - 3601;
         store.tracked.get_mut(&selection.url).unwrap().next_poll = 0;
     }
     external::poll(&server).await.unwrap();
@@ -726,7 +769,7 @@ async fn external_retention_bounds_idle_checkouts_but_preserves_active_and_track
         .preferences
         .external
         .max_checkouts = 2;
-    let now = chrono::Utc::now();
+    let now = crate::timeutil::now_utc();
     for (id, days) in [(1, 0), (2, 1), (3, 2), (4, 8), (5, 9), (6, 9), (7, 9)] {
         crate::fsutil::ensure_dir(
             data.path(),
@@ -738,7 +781,8 @@ async fn external_retention_bounds_idle_checkouts_but_preserves_active_and_track
         review.repo.id = id;
         review.repo.installation = None;
         let mut summary = dashboard::JobSummary::queued(&review);
-        summary.queued_at = (now - chrono::Duration::days(days)).to_rfc3339();
+        summary.queued_at =
+            crate::timeutil::format_rfc3339(now - crate::timeutil::Duration::days(days));
         summary.set_state("complete", None);
         server.update_job(summary).await.unwrap();
         if id == 5 || id == 6 {
@@ -830,7 +874,7 @@ async fn external_unconfigured_and_rejected_admissions_preserve_quota_and_retry_
     assert_eq!(store.tracked[&item.url].head_sha, "a".repeat(40));
     assert_eq!(store.admissions.len(), 1);
     server.stopping.send_replace(true);
-    let result = external::submit(&server, &item.url, dashboard::Mode::Quick, "manual").await;
+    let result = external::submit(&server, &item.url, dashboard::Mode::Quick, None, "manual").await;
     assert!(result.is_err());
     assert_eq!(
         external::Store::load(data.path()).unwrap().admissions.len(),
@@ -842,7 +886,7 @@ async fn external_unconfigured_and_rejected_admissions_preserve_quota_and_retry_
 async fn external_retention_prunes_inactive_prs_inside_an_active_repository() {
     let mock = MockServer::start().await;
     let (data, server) = server(&mock, runner::Runner::current().unwrap(), true).await;
-    let now = chrono::Utc::now();
+    let now = crate::timeutil::now_utc();
     server
         .dashboard
         .lock()
@@ -872,7 +916,8 @@ async fn external_retention_prunes_inactive_prs_inside_an_active_repository() {
             "manual",
         );
         let mut summary = dashboard::JobSummary::queued(&review);
-        summary.queued_at = (now - chrono::Duration::days(days)).to_rfc3339();
+        summary.queued_at =
+            crate::timeutil::format_rfc3339(now - crate::timeutil::Duration::days(days));
         summary.set_state("complete", None);
         server.update_job(summary).await.unwrap();
         if matches!(number, 10 | 11) {

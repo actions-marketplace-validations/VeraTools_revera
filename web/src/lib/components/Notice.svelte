@@ -7,11 +7,10 @@
 </script>
 
 <div
-  class="notice"
-  class:error={kind === 'error'}
-  class:success={kind === 'success'}
+  class={['notice', { error: kind === 'error', success: kind === 'success' }]}
   role={kind === 'error' ? 'alert' : 'status'}
 >
-  <span>{message}</span>{#if retry}<button class="button small" onclick={retry}>Try again</button
-    >{/if}
+  <span>{message}</span>{#if retry}<button class="button small" onclick={retry}>
+      Try again
+    </button>{/if}
 </div>

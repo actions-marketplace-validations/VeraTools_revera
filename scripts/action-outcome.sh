@@ -4,12 +4,14 @@
 #
 #   action-outcome.sh CODE REPORT_PATH FAIL_ON
 #
-# Writes status / report-path / findings to $GITHUB_OUTPUT (when set) and
-# exits 0 or 1 according to FAIL_ON.
+# Writes status / report-path / findings to $GITHUB_OUTPUT (when set),
+# appends the review or status summary to $GITHUB_STEP_SUMMARY (when set),
+# and exits 0 or 1 according to FAIL_ON.
 #   CODE 0 -> complete, 2 -> partial, anything else -> failed
 #   (101 = Rust panic, 127 = binary missing, 137 = SIGKILL, ...)
-# The report is only trusted for complete/partial runs; a failed process
-# never gets findings counted from whatever file happens to be on disk.
+# The report is only trusted for complete/partial runs, and for exit 1 when
+# it says `failed` itself (no model call succeeded); a failed process never
+# gets findings counted from whatever file happens to be on disk.
 # A complete/partial exit whose report is missing or unreadable is
 # classified failed: the outcome cannot be verified, so it is not reported.
 # REPORT_PATH '-' is an index run without a report: 0 -> complete, all other
@@ -30,14 +32,33 @@ report_out=""
 findings=0
 if [ "$report" = - ]; then
   if [ "$code" != 0 ]; then status=failed; fi
-elif [ "$status" != failed ] && [ -f "$report" ]; then
-  if findings=$(python3 - "$report" <<'PY'
+elif { [ "$status" != failed ] || [ "$code" = 1 ]; } && [ ! -L "$report" ] && [ -f "$report" ]; then
+  if findings=$(python3 -I - "$report" "${GITHUB_STEP_SUMMARY:-}" "$status" <<'PY'
 import json, sys
 try:
-    rep = json.load(open(sys.argv[1]))
+    with open(sys.argv[1], encoding="utf-8") as fh:
+        rep = json.load(fh)
     if not isinstance(rep.get("findings"), list) or not isinstance(rep.get("plan", {}).get("summary_markdown"), str):
         raise ValueError("missing findings/plan.summary_markdown")
-    print(len([f for f in rep["findings"] if f.get("validation_status") == "accepted"]))
+    failed = sys.argv[3] == "failed"
+    if failed and rep.get("status") != "failed":
+        sys.exit(1)  # not this failure's report
+    accepted = [] if failed else [
+        f
+        for f in rep["findings"]
+        if f.get("validation_status") == "accepted"
+        and f.get("duplicate_of") is None
+    ]
+    summary_path = sys.argv[2]
+    if summary_path:
+        try:
+            with open(summary_path, "a", encoding="utf-8") as sf:
+                sf.write(rep["plan"]["summary_markdown"] + "\n")
+        except OSError as e:
+            # never echo the summary itself; the exit status is unchanged
+            reason = e.strerror or type(e).__name__
+            sys.stderr.write(f"revera: warning: could not append the review summary to GITHUB_STEP_SUMMARY: {reason}\n")
+    print(len(accepted))
 except Exception as e:
     sys.stderr.write(f"revera: cannot read report: {e}\n")
     sys.exit(1)
@@ -45,8 +66,10 @@ PY
   ); then
     report_out="$report"
   else
-    echo "revera: process exited $code but the report at $report is unreadable" >&2
-    status=failed
+    if [ "$status" != failed ]; then
+      echo "revera: process exited $code but the report at $report is unreadable" >&2
+      status=failed
+    fi
     findings=0
   fi
 elif [ "$status" != failed ]; then
@@ -61,16 +84,18 @@ out=${GITHUB_OUTPUT:-/dev/null}
   echo "findings=$findings"
 } >> "$out"
 
+# A summary that cannot be written is a warning, never a different exit.
+summary() {
+  # shellcheck disable=SC2059 # callers pass the format string
+  if ! printf "$@" 2>/dev/null >> "$GITHUB_STEP_SUMMARY"; then
+    echo "revera: warning: could not append the status summary to GITHUB_STEP_SUMMARY" >&2
+  fi
+}
 if [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then
   if [ "$report" = - ]; then
-    printf '## Revera index\n\n**Status: %s** — revera exited %s; see the step log.\n' "$status" "$code" >> "$GITHUB_STEP_SUMMARY"
-  elif [ -n "$report_out" ]; then
-    python3 - "$report_out" <<'PY' >> "$GITHUB_STEP_SUMMARY" || true
-import json, sys
-print(json.load(open(sys.argv[1]))["plan"]["summary_markdown"])
-PY
-  else
-    printf '## Revera review\n\n**Status: failed** — revera exited %s before writing a report; see the step log.\n' "$code" >> "$GITHUB_STEP_SUMMARY"
+    summary '## Revera index\n\n**Status: %s** — revera exited %s; see the step log.\n' "$status" "$code"
+  elif [ -z "$report_out" ]; then
+    summary '## Revera review\n\n**Status: failed** — revera exited %s before writing a report; see the step log.\n' "$code"
   fi
 fi
 

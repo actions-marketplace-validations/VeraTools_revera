@@ -206,7 +206,7 @@ struct Read {
     etag: Option<String>,
 }
 async fn read(server: &Server, path: &str, etag: Option<&str>) -> Outcome<Read> {
-    let now = chrono::Utc::now().timestamp();
+    let now = crate::timeutil::now_unix();
     let retry_at = server.external.lock().await.retry_at;
     if retry_at > now {
         return Err(Failure {
@@ -223,28 +223,48 @@ async fn read(server: &Server, path: &str, etag: Option<&str>) -> Outcome<Read> 
     let status = response.status();
     if status == StatusCode::FORBIDDEN || status == StatusCode::TOO_MANY_REQUESTS {
         let headers = response.headers();
-        let seconds = headers
+        let retry_after = headers
             .get("retry-after")
             .and_then(|h| h.to_str().ok())
-            .and_then(|h| h.parse::<u64>().ok())
-            .or_else(|| {
-                (headers
-                    .get("x-ratelimit-remaining")
-                    .and_then(|h| h.to_str().ok())
-                    == Some("0"))
-                .then(|| {
-                    headers
-                        .get("x-ratelimit-reset")?
-                        .to_str()
-                        .ok()?
-                        .parse::<i64>()
-                        .ok()
-                })
-                .flatten()
-                .map(|reset| (reset - now).max(1) as u64)
+            .and_then(|h| h.parse::<u64>().ok());
+        let remaining_zero = headers
+            .get("x-ratelimit-remaining")
+            .and_then(|h| h.to_str().ok())
+            == Some("0");
+        let reset_seconds = remaining_zero
+            .then(|| {
+                headers
+                    .get("x-ratelimit-reset")?
+                    .to_str()
+                    .ok()?
+                    .parse::<i64>()
+                    .ok()
             })
-            .unwrap_or(60)
-            .clamp(1, 86400);
+            .flatten()
+            .map(|reset| (reset - now).max(1) as u64);
+        let mut is_rate_limit =
+            status == StatusCode::TOO_MANY_REQUESTS || retry_after.is_some() || remaining_zero;
+        if !is_rate_limit {
+            let mut response = response;
+            let mut body = Vec::new();
+            while let Some(chunk) = response.chunk().await.map_err(Failure::upstream)? {
+                let remaining = (64 * 1024usize).saturating_sub(body.len());
+                body.extend_from_slice(&chunk[..chunk.len().min(remaining)]);
+                if body.len() >= 64 * 1024 {
+                    break;
+                }
+            }
+            let lower = String::from_utf8_lossy(&body).to_ascii_lowercase();
+            // Secondary limits say "abuse detection"; a bare "abuse" can describe a
+            // per-repository restriction that must not lock out every external PR.
+            is_rate_limit = lower.contains("rate limit") || lower.contains("abuse detection");
+        }
+        if !is_rate_limit {
+            // Non-rate-limit 403 (e.g. DMCA takedown or access restriction) is
+            // per-repository and must not trigger a global external lockout.
+            return Err(Failure::access());
+        }
+        let seconds = retry_after.or(reset_seconds).unwrap_or(60).clamp(1, 86400);
         let mut store = server.external.lock().await;
         store.retry_at = now + seconds as i64;
         store
@@ -357,22 +377,35 @@ pub async fn submit(
     server: &Server,
     url: &str,
     mode: dashboard::Mode,
+    preset: Option<String>,
     trigger: &str,
 ) -> Outcome<Value> {
     let target = PrUrl::parse(url)?;
+    server
+        .check_preset(preset.as_deref())
+        .await
+        .map_err(|e| Failure::new(StatusCode::UNPROCESSABLE_ENTITY, e.to_string()))?;
     let resolved = resolve(server, &target).await?;
-    enqueue(server, resolved, target.number, mode, trigger, None).await
+    enqueue(
+        server,
+        resolved,
+        target.number,
+        (mode, preset),
+        trigger,
+        None,
+    )
+    .await
 }
 async fn enqueue(
     server: &Server,
     resolved: Resolved,
     number: u64,
-    mode: dashboard::Mode,
+    (mode, preset): (dashboard::Mode, Option<String>),
     trigger: &str,
     admission: Option<&super::queue::ReviewAdmission>,
 ) -> Outcome<Value> {
     let policy = server.dashboard.lock().await.preferences.external.clone();
-    let admitted_at = chrono::Utc::now().timestamp();
+    let admitted_at = crate::timeutil::now_unix();
     {
         let mut store = server.external.lock().await;
         let mut next = store.clone();
@@ -390,6 +423,7 @@ async fn enqueue(
         trigger,
     );
     job.mode = mode;
+    job.preset = preset;
     let id = job.id.clone();
     if !server.enqueue_inner(job, admission).await {
         // Admissions are reserved before enqueue to serialize the hourly cap.
@@ -418,7 +452,7 @@ pub async fn stale(server: &Server, summary: &dashboard::JobSummary) -> Option<b
     let head = summary.head_sha.as_deref()?;
     let target = PrUrl::parse(summary.pr_url.as_deref()?).ok()?;
     let key = target.url();
-    let now = chrono::Utc::now().timestamp();
+    let now = crate::timeutil::now_unix();
     if let Some((at, current)) = server.external_heads.lock().await.get(&key)
         && now - at < 60
     {
@@ -454,13 +488,21 @@ struct Review {
     url: String,
     #[serde(default)]
     mode: dashboard::Mode,
+    preset: Option<String>,
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Track {
+    url: String,
+    #[serde(default)]
+    mode: dashboard::Mode,
 }
 async fn create(
     State(server): State<Arc<Server>>,
     Json(input): Json<Review>,
 ) -> Outcome<Json<Value>> {
     Ok(Json(
-        submit(&server, &input.url, input.mode, "manual").await?,
+        submit(&server, &input.url, input.mode, input.preset, "manual").await?,
     ))
 }
 async fn staleness(
@@ -493,7 +535,10 @@ async fn save_policy(
     Ok(Json(json!({"ok": true})))
 }
 async fn list(State(server): State<Arc<Server>>) -> Json<Value> {
-    Json(json!({"tracked": server.external.lock().await.tracked.values().collect::<Vec<_>>()}))
+    let mut value =
+        json!({"tracked": server.external.lock().await.tracked.values().collect::<Vec<_>>()});
+    crate::redact::json(&mut value);
+    Json(value)
 }
 async fn discover(
     State(server): State<Arc<Server>>,
@@ -550,7 +595,7 @@ async fn discover(
 async fn track(
     State(server): State<Arc<Server>>,
     axum::Extension(session): axum::Extension<auth::Session>,
-    Json(input): Json<Review>,
+    Json(input): Json<Track>,
 ) -> Outcome<Json<Value>> {
     let target = PrUrl::parse(&input.url)?;
     let policy = server.dashboard.lock().await.preferences.external.clone();
@@ -663,6 +708,7 @@ async fn untrack(
     *store = next;
     drop(store);
     server.close((repo_id, number, Source::External)).await?;
+    let _ = cleanup_checkout(&server, repo_id, number).await;
     Ok(Json(json!({"ok": true})))
 }
 #[derive(Deserialize)]
@@ -694,6 +740,11 @@ async fn ignore(
     Ok(Json(json!({"ok": true})))
 }
 
+enum RepoCheck {
+    Public(Repo),
+    Stopped(&'static str),
+}
+
 /// Called by the existing reconcile cadence, even when installation reconciliation fails.
 pub async fn poll(server: &Server) -> Result<()> {
     let Ok(_poll) = server.external_poll.try_lock() else {
@@ -701,8 +752,8 @@ pub async fn poll(server: &Server) -> Result<()> {
     };
     let policy = server.dashboard.lock().await.preferences.external.clone();
     if policy.tracking_enabled {
-        let now = chrono::Utc::now().timestamp();
-        let due: Vec<_> = server
+        let now = crate::timeutil::now_unix();
+        let mut due: Vec<_> = server
             .external
             .lock()
             .await
@@ -711,8 +762,27 @@ pub async fn poll(server: &Server) -> Result<()> {
             .filter(|item| item.status == "tracking" && item.next_poll <= now)
             .cloned()
             .collect();
+        // Round-robin fairness: oldest due items poll first so one failing PR
+        // cannot repeatedly starve alphabetically later targets.
+        due.sort_by(|a, b| {
+            a.next_poll
+                .cmp(&b.next_poll)
+                .then_with(|| a.url.cmp(&b.url))
+        });
+        // Deduplicate `/repos/{owner}/{repo}` metadata reads within one poll pass.
+        let mut repo_cache = std::collections::HashMap::<String, RepoCheck>::new();
         for item in due {
-            if let Err(error) = poll_one(server, &policy, &item, now).await {
+            if !server
+                .dashboard
+                .lock()
+                .await
+                .preferences
+                .external
+                .tracking_enabled
+            {
+                break;
+            }
+            if let Err(error) = poll_one(server, &policy, &item, now, &mut repo_cache).await {
                 let mut store = server.external.lock().await;
                 if let Some(current) = store.tracked.get_mut(&item.url)
                     && current.status == "tracking"
@@ -730,7 +800,13 @@ pub async fn poll(server: &Server) -> Result<()> {
     }
     prune(server, &policy).await
 }
-async fn poll_one(server: &Server, policy: &Policy, item: &Tracked, now: i64) -> Outcome<()> {
+async fn poll_one(
+    server: &Server,
+    policy: &Policy,
+    item: &Tracked,
+    now: i64,
+    repo_cache: &mut std::collections::HashMap<String, RepoCheck>,
+) -> Outcome<()> {
     let admission =
         server
             .queue
@@ -738,23 +814,74 @@ async fn poll_one(server: &Server, policy: &Policy, item: &Tracked, now: i64) ->
             .await
             .review_admission((item.repo_id, item.number, Source::External));
     let target = PrUrl::parse(&item.url)?;
-    // Visibility can change since tracking was selected. Check it before using PR data.
-    let metadata = match read(server, &format!("/repos/{}", target.repo), None).await {
-        Err(error) if error.status == StatusCode::UNPROCESSABLE_ENTITY => {
-            return stop(server, item, "deleted or requires access/installation").await;
+    // Visibility can change since tracking was selected. Check it before using PR data,
+    // deduplicating `/repos/{repo}` across multiple tracked PRs in the same repo.
+    let cache_key = target.repo.to_ascii_lowercase();
+    let repo = match repo_cache.get(&cache_key) {
+        Some(RepoCheck::Public(repo)) => repo.clone(),
+        Some(RepoCheck::Stopped(reason)) => return stop(server, item, reason).await,
+        None => {
+            let metadata = match read(server, &format!("/repos/{}", target.repo), None).await {
+                Err(error) if error.status == StatusCode::UNPROCESSABLE_ENTITY => {
+                    repo_cache.insert(
+                        cache_key,
+                        RepoCheck::Stopped("deleted or requires access/installation"),
+                    );
+                    return stop(server, item, "deleted or requires access/installation").await;
+                }
+                result => result?,
+            }
+            .value
+            .context("missing repository metadata")?;
+            if metadata["private"].as_bool() != Some(false) {
+                repo_cache.insert(
+                    cache_key,
+                    RepoCheck::Stopped("repository is no longer public"),
+                );
+                return stop(server, item, "repository is no longer public").await;
+            }
+            let repo = public_repo(&metadata, policy)?;
+            repo_cache.insert(cache_key, RepoCheck::Public(repo.clone()));
+            repo
         }
-        result => result?,
-    }
-    .value
-    .context("missing repository metadata")?;
-    if metadata["private"].as_bool() != Some(false) {
-        return stop(server, item, "repository is no longer public").await;
-    }
-    let repo = public_repo(&metadata, policy)?;
+    };
     if repo.id != item.repo_id {
         return stop(server, item, "repository identity changed").await;
     }
-    let result = match read(server, &target.api_path(), item.etag.as_deref()).await {
+    // Check if an earlier admitted review for the current head was interrupted by
+    // a server restart; if so, bypass ETag 304 so the interrupted head is retried.
+    let needs_restart_retry = !item.head_sha.is_empty()
+        && !server
+            .queue
+            .lock()
+            .await
+            .contains((item.repo_id, item.number, Source::External))
+        && {
+            let dashboard = server.dashboard.lock().await;
+            dashboard
+                .jobs
+                .values()
+                .filter(|j| {
+                    j.source == Source::External
+                        && j.repo_id == Some(item.repo_id)
+                        && j.pr == Some(item.number)
+                        && j.head_sha.as_deref() == Some(item.head_sha.as_str())
+                })
+                .max_by(|a, b| a.queued_at.cmp(&b.queued_at).then(a.id.cmp(&b.id)))
+                .is_some_and(|j| {
+                    j.status == "cancelled"
+                        && matches!(
+                            j.reason.as_deref(),
+                            Some("server restarted" | "server shutting down")
+                        )
+                })
+        };
+    let request_etag = if needs_restart_retry {
+        None
+    } else {
+        item.etag.as_deref()
+    };
+    let result = match read(server, &target.api_path(), request_etag).await {
         Err(error) if error.status == StatusCode::UNPROCESSABLE_ENTITY => {
             return stop(server, item, "deleted or requires access/installation").await;
         }
@@ -767,8 +894,18 @@ async fn poll_one(server: &Server, policy: &Policy, item: &Tracked, now: i64) ->
         }
         validate_pr(&pr, &target, &repo)?;
         next_head = pr["head"]["sha"].as_str().unwrap().into();
-        if next_head != item.head_sha {
-            // Serialize selection/untrack against admission, without holding locks over network reads.
+        if next_head != item.head_sha || needs_restart_retry {
+            // Recheck live tracking policy & selection without holding locks over network reads.
+            if !server
+                .dashboard
+                .lock()
+                .await
+                .preferences
+                .external
+                .tracking_enabled
+            {
+                return Ok(());
+            }
             let current = server.external.lock().await.tracked.get(&item.url).cloned();
             if current.as_ref().is_none_or(|current| {
                 current.status != "tracking" || current.head_sha != item.head_sha
@@ -779,7 +916,7 @@ async fn poll_one(server: &Server, policy: &Policy, item: &Tracked, now: i64) ->
                 server,
                 Resolved { repo, pr },
                 item.number,
-                item.mode,
+                (item.mode, None),
                 "tracking",
                 Some(&admission),
             )
@@ -811,50 +948,66 @@ async fn stop(server: &Server, item: &Tracked, reason: &str) -> Outcome<()> {
     server
         .close((item.repo_id, item.number, Source::External))
         .await?;
+    let _ = cleanup_checkout(server, item.repo_id, item.number).await;
+    Ok(())
+}
+
+async fn cleanup_checkout(server: &Server, repo_id: u64, number: u64) -> Result<()> {
+    let root = crate::fsutil::ensure_dir(&server.settings.data_dir, FsPath::new("external"))?;
+    let mut garbage = Vec::new();
+    {
+        // Hold both queue and fixes locks across staging so neither a review
+        // nor an external fix can be admitted while the checkout is detached.
+        let queue = server.queue.lock().await;
+        let fixes = server.fixes.lock().await;
+        let busy_review = queue.contains((repo_id, number, Source::External));
+        let busy_fix = fixes.active_external_targets().contains(&(repo_id, number));
+        if !busy_review && !busy_fix {
+            let dir = root
+                .join(repo_id.to_string())
+                .join(format!("pull-{number}"));
+            if std::fs::symlink_metadata(&dir).is_ok_and(|meta| meta.file_type().is_dir()) {
+                stage_removal(&root, &dir, &mut garbage)?;
+            }
+        }
+        drop(fixes);
+        drop(queue);
+    }
+    if !garbage.is_empty() {
+        tokio::task::spawn_blocking(move || -> Result<()> {
+            for dir in garbage {
+                std::fs::remove_dir_all(dir)?;
+            }
+            Ok(())
+        })
+        .await??;
+    }
     Ok(())
 }
 
 async fn prune(server: &Server, policy: &Policy) -> Result<()> {
     let root = crate::fsutil::ensure_dir(&server.settings.data_dir, FsPath::new("external"))?;
-    // Stage removals under the queue lock so a selected checkout cannot become active.
-    // Slow recursive deletion happens after releasing all server locks.
-    let queue = server.queue.lock().await;
-    let mut keep: BTreeSet<_> = queue
-        .pending
-        .values()
-        .chain(queue.running.values().map(|r| &r.job))
-        .filter(|job| job.repo.source() == Source::External)
-        .map(|job| (job.repo.id, job.key().1))
-        .collect();
-    keep.extend(
-        server
-            .external
-            .lock()
-            .await
-            .tracked
+    let cutoff =
+        crate::timeutil::now_utc() - crate::timeutil::Duration::days(policy.retention_days as i64);
+    let recent: BTreeMap<_, _> = {
+        let dashboard = server.dashboard.lock().await;
+        dashboard
+            .jobs
             .values()
-            .filter(|item| item.status == "tracking")
-            .map(|item| (item.repo_id, item.number)),
-    );
-    let cutoff = chrono::Utc::now() - chrono::Duration::days(policy.retention_days as i64);
-    let dashboard = server.dashboard.lock().await;
-    let recent: BTreeMap<_, _> = dashboard
-        .jobs
-        .values()
-        .filter(|job| job.source == Source::External)
-        .filter_map(|job| {
-            Some((
-                (job.repo_id?, job.pr?),
-                chrono::DateTime::parse_from_rfc3339(&job.queued_at).ok()?,
-            ))
-        })
-        .fold(BTreeMap::new(), |mut acc, (id, at)| {
-            acc.entry(id)
-                .and_modify(|old| *old = at.max(*old))
-                .or_insert(at);
-            acc
-        });
-    drop(dashboard);
+            .filter(|job| job.source == Source::External)
+            .filter_map(|job| {
+                Some((
+                    (job.repo_id?, job.pr?),
+                    crate::timeutil::parse_rfc3339(&job.queued_at)?,
+                ))
+            })
+            .fold(BTreeMap::new(), |mut acc, (id, at)| {
+                acc.entry(id)
+                    .and_modify(|old| *old = at.max(*old))
+                    .or_insert(at);
+                acc
+            })
+    };
     let mut repo_recent = BTreeMap::new();
     for ((id, _), at) in &recent {
         repo_recent
@@ -862,6 +1015,34 @@ async fn prune(server: &Server, policy: &Policy) -> Result<()> {
             .and_modify(|old| *old = (*at).max(*old))
             .or_insert(*at);
     }
+    // Stage removals under both queue and fixes locks so a selected checkout
+    // cannot become active for a review or fix mid-detach. Slow recursive
+    // deletion happens after releasing all server locks.
+    let queue = server.queue.lock().await;
+    let (tracking, stopped) = {
+        let external = server.external.lock().await;
+        let mut tracking = BTreeSet::new();
+        let mut stopped = BTreeSet::new();
+        for item in external.tracked.values() {
+            if item.status == "tracking" {
+                tracking.insert((item.repo_id, item.number));
+            } else if item.status == "stopped" {
+                stopped.insert((item.repo_id, item.number));
+            }
+        }
+        (tracking, stopped)
+    };
+    let fixes = server.fixes.lock().await;
+    let mut keep: BTreeSet<_> = queue
+        .pending
+        .values()
+        .chain(queue.running.values().map(|r| &r.job))
+        .filter(|job| job.repo.source() == Source::External)
+        .map(|job| (job.repo.id, job.key().1))
+        .collect();
+    // Protect workspaces belonging to active external fix jobs.
+    keep.extend(fixes.active_external_targets());
+    keep.extend(tracking);
     let mut dirs = Vec::new();
     let mut garbage = Vec::new();
     for entry in std::fs::read_dir(&root)? {
@@ -916,11 +1097,14 @@ async fn prune(server: &Server, policy: &Policy) -> Result<()> {
     workspaces.sort_by_key(|entry| std::cmp::Reverse(entry.2));
     for (index, (target, dir, at)) in workspaces.into_iter().enumerate() {
         if !keep.contains(&target)
-            && (index >= policy.max_checkouts || at.is_none_or(|at| at < cutoff))
+            && (stopped.contains(&target)
+                || index >= policy.max_checkouts
+                || at.is_none_or(|at| at < cutoff))
         {
             stage_removal(&root, &dir, &mut garbage)?;
         }
     }
+    drop(fixes);
     drop(queue);
     tokio::task::spawn_blocking(move || -> Result<()> {
         for dir in garbage {

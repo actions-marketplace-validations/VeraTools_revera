@@ -3,7 +3,7 @@ use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Repo {
     pub id: u64,
     /// None is an external public target, never an installation placeholder.
@@ -78,9 +78,9 @@ pub type Key = (u64, u64, Source);
 /// Unix seconds; normalize so the two compare equal.
 fn pushed_at(value: &Value) -> String {
     match value {
-        Value::String(s) => chrono::DateTime::parse_from_rfc3339(s)
-            .map(|t| t.timestamp().to_string())
-            .unwrap_or_else(|_| s.clone()),
+        Value::String(s) => crate::timeutil::parse_rfc3339(s)
+            .map(|t| t.unix_timestamp().to_string())
+            .unwrap_or_else(|| s.clone()),
         Value::Number(n) => n.as_i64().map_or_else(|| n.to_string(), |t| t.to_string()),
         _ => String::new(),
     }
@@ -98,6 +98,8 @@ pub struct Job {
     pub id: String,
     pub trigger: String,
     pub mode: Mode,
+    /// Requested model preset; `None` uses the repository's or server's default.
+    pub preset: Option<String>,
     pub comment: Option<u64>,
     pub repo: Repo,
     pub kind: Kind,
@@ -109,6 +111,7 @@ impl Job {
             id: uuid::Uuid::new_v4().simple().to_string(),
             trigger: trigger.into(),
             mode: Mode::Standard,
+            preset: None,
             comment: None,
             repo,
             kind,
@@ -227,6 +230,7 @@ impl super::Server {
                 };
                 job.trigger = "mention".into();
                 job.mode = previous.mode;
+                job.preset.clone_from(&previous.preset);
             }
         }
         if let Some(previous) = requested
@@ -234,6 +238,7 @@ impl super::Server {
         {
             job.trigger = previous.trigger;
             job.mode = previous.mode;
+            job.preset = previous.preset;
             job.comment = previous.comment;
             if let Kind::Review {
                 force: previous_force,
@@ -254,7 +259,8 @@ pub enum Event {
     Job(Job),
     Retarget(Job),
     Close(u64, u64),
-    Rerequest(Repo, u64),
+    /// The pull request, and the job whose check is re-run when known.
+    Rerequest(Repo, u64, Option<String>),
     Mention(super::mentions::Request),
     RemoveInstallation(u64),
     RemoveRepos(Vec<Repo>),
@@ -337,6 +343,7 @@ pub fn map_with_preferences(
                     id: uuid::Uuid::new_v4().simple().to_string(),
                     trigger: "auto".into(),
                     mode: preferences.mode(&repo.full_name),
+                    preset: None,
                     comment: None,
                     repo,
                     kind: Kind::Review {
@@ -363,6 +370,7 @@ pub fn map_with_preferences(
                 id: uuid::Uuid::new_v4().simple().to_string(),
                 trigger: "webhook".into(),
                 mode: Mode::Standard,
+                preset: None,
                 comment: None,
                 repo,
                 kind: Kind::Index,
@@ -373,12 +381,17 @@ pub fn map_with_preferences(
                 && v["check_run"]["name"].as_str() == Some("Revera")
                 && v["check_run"]["app"]["id"].as_u64() == Some(app_id) =>
         {
-            let number = v["check_run"]["external_id"]
+            let mut external_id = v["check_run"]["external_id"]
                 .as_str()
+                .unwrap_or_default()
+                .splitn(2, ':');
+            let number = external_id
+                .next()
                 .and_then(|s| s.parse::<u64>().ok())
                 .filter(|n| *n > 0)
                 .context("check missing PR external_id")?;
-            return Ok(Event::Rerequest(repo, number));
+            let job = external_id.next().map(str::to_owned);
+            return Ok(Event::Rerequest(repo, number, job));
         }
         _ => {}
     }

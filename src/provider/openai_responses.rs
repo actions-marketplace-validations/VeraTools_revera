@@ -1,8 +1,11 @@
 use super::http::{
     AttemptState, HttpClient, HttpRequestSpec, HttpTransport, Parse, ProtocolAdapter,
-    capped_effort, detect_400_fallback, route_headers,
+    capped_effort, detect_400_fallback, from_route_api_key, join_endpoint_url, parse_json_response,
+    route_compat_key, route_headers,
 };
-use super::{ChatMessage, LedgerHandle, ProviderError, Role, ToolCall, ToolSpec, Usage};
+use super::{
+    ChatMessage, LedgerHandle, ProviderError, Role, ToolCall, ToolSpec, Usage, join_user_runs,
+};
 use crate::config::{ModelRoute, ReasoningEffort};
 use serde_json::{Value, json};
 
@@ -12,31 +15,29 @@ pub struct OpenAiResponsesAdapter {
     api_key: String,
     base: String,
     cache_key: Option<String>,
+    // A later turn replays the same transcript. Suppress only the rejected
+    // item on this client, without changing other clients' capabilities.
+    dangling_id: std::sync::Mutex<Option<String>>,
 }
 
 pub type OpenAiResponsesClient = HttpClient<OpenAiResponsesAdapter>;
 
 impl OpenAiResponsesAdapter {
     pub fn from_route(route: ModelRoute) -> Result<Self, ProviderError> {
-        let env_name = route.api_key_env.clone().unwrap_or_default();
-        let api_key =
-            crate::redact::secret_env(&env_name).ok_or(ProviderError::MissingKey(env_name))?;
+        let api_key = from_route_api_key(&route)?;
         Ok(Self::with_api_key(route, api_key))
     }
 
     pub fn with_api_key(route: ModelRoute, api_key: String) -> Self {
+        let api_key = api_key.trim().to_string();
         crate::redact::register(&api_key);
-        let base = route
-            .base_url
-            .as_deref()
-            .unwrap_or("")
-            .trim_end_matches('/')
-            .to_string();
+        let base = route.base_url.as_deref().unwrap_or("").to_string();
         Self {
             route,
             api_key,
             base,
             cache_key: None,
+            dangling_id: Default::default(),
         }
     }
 
@@ -68,17 +69,52 @@ impl HttpClient<OpenAiResponsesAdapter> {
     }
 }
 
-/// Responses API `input`: system -> top-level `instructions`; user/assistant
+fn reasoning_items(state: &Option<Value>) -> impl Iterator<Item = &Value> {
+    state
+        .as_ref()
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter(|item| item["type"].as_str() == Some("reasoning"))
+}
+
+/// Whether the system prompt goes in a `developer` message at the start of
+/// `input`. OpenAI places `instructions` after `input` from GPT-6.2 on, where
+/// they are never cached. Other servers keep `instructions`: some reject the
+/// `developer` role, and Ollama drops such messages without an error. Local
+/// models are often aliased to GPT-3.5 or GPT-4 names, so those don't count.
+fn takes_developer_role(base: &str, model: &str) -> bool {
+    let host = url::Url::parse(base)
+        .ok()
+        .and_then(|url| url.host_str().map(str::to_ascii_lowercase))
+        .unwrap_or_default();
+    let model = model.rsplit('/').next().unwrap_or(model);
+    host == "api.openai.com"
+        || host.ends_with(".api.openai.com")
+        || host.ends_with(".openai.azure.com")
+        || (model.starts_with("gpt-")
+            && !["gpt-oss", "gpt-3", "gpt-4"]
+                .iter()
+                .any(|local| model.starts_with(local)))
+}
+
+/// Responses API `input`: system -> returned separately; user/assistant
 /// text -> {role, content:[{type: input_text|output_text}]}; assistant tool
 /// calls -> function_call items; tool results -> function_call_output items.
-fn to_input(messages: &[ChatMessage]) -> (Vec<String>, Vec<Value>) {
-    let mut instructions: Vec<String> = vec![];
+/// Returns `(system, input, emitted_provider_state)`.
+fn to_input(
+    messages: &[ChatMessage],
+    drop_provider_state: bool,
+    drop_reasoning: bool,
+) -> (Vec<String>, Vec<Value>, bool) {
+    let mut system: Vec<String> = vec![];
     let mut out: Vec<Value> = vec![];
+    let mut sent_provider_state = false;
     for m in messages {
         match m.role {
             Role::System => {
                 if let Some(c) = &m.content {
-                    instructions.push(c.clone());
+                    system.push(c.clone());
                 }
             }
             Role::User => {
@@ -88,16 +124,21 @@ fn to_input(messages: &[ChatMessage]) -> (Vec<String>, Vec<Value>) {
                 }));
             }
             Role::Assistant => {
+                let has_following = m.content.is_some() || !m.tool_calls.is_empty();
+                // Reasoning items must precede this turn's assistant message
+                // and/or function_call items (matching OpenAI's output order
+                // and avoiding dangling reasoning items on nudged text turns).
+                if !drop_provider_state && !drop_reasoning && has_following {
+                    for item in reasoning_items(&m.provider_state) {
+                        out.push(item.clone());
+                        sent_provider_state = true;
+                    }
+                }
                 if let Some(c) = &m.content {
                     out.push(json!({
                         "role": "assistant",
                         "content": [{"type": "output_text", "text": c}],
                     }));
-                }
-                // reasoning items go immediately before this turn's
-                // function_call items (store:false echo-back)
-                if let Some(Value::Array(items)) = &m.provider_state {
-                    out.extend(items.iter().cloned());
                 }
                 for t in &m.tool_calls {
                     out.push(json!({
@@ -117,7 +158,7 @@ fn to_input(messages: &[ChatMessage]) -> (Vec<String>, Vec<Value>) {
             }
         }
     }
-    (instructions, out)
+    (system, out, sent_provider_state)
 }
 
 impl ProtocolAdapter for OpenAiResponsesAdapter {
@@ -126,6 +167,10 @@ impl ProtocolAdapter for OpenAiResponsesAdapter {
             "openai-responses:{}",
             crate::config::identity_url(&self.base)
         )
+    }
+
+    fn compat_key(&self) -> String {
+        route_compat_key("openai-responses", &self.base, &self.route)
     }
 
     fn model(&self) -> &str {
@@ -154,43 +199,80 @@ impl ProtocolAdapter for OpenAiResponsesAdapter {
         tools: &[ToolSpec],
         attempt: &mut AttemptState,
     ) -> Result<HttpRequestSpec, ProviderError> {
-        let (instructions, input) = to_input(messages);
-        let tool_specs: Vec<Value> = tools
-            .iter()
-            .map(|t| {
+        let developer_role =
+            !attempt.drop_developer_role && takes_developer_role(&self.base, &self.route.model);
+        let joined;
+        let messages = if developer_role {
+            messages
+        } else {
+            joined = join_user_runs(messages);
+            &joined
+        };
+        let (system, mut input, sent_provider_state) = to_input(
+            messages,
+            attempt.drop_provider_state || attempt.drop_reasoning_items,
+            attempt.drop_reasoning,
+        );
+        attempt.sent_provider_state = sent_provider_state;
+        if sent_provider_state && let Some(id) = self.dangling_id.lock().unwrap().as_deref() {
+            input.retain(|item| item["type"] != "reasoning" || item["id"] != id);
+            attempt.sent_provider_state = input.iter().any(|item| item["type"] == "reasoning");
+        }
+        let system = system.join("\n\n");
+        attempt.sent_developer_role = developer_role && !system.is_empty();
+        if attempt.sent_developer_role {
+            input.insert(
+                0,
                 json!({
-                    "type": "function",
-                    "name": t.name,
-                    "description": t.description,
-                    "parameters": t.parameters,
-                    "strict": false,
-                })
-            })
-            .collect();
+                    "role": "developer",
+                    "content": [{"type": "input_text", "text": system}],
+                }),
+            );
+        }
         let mut body = json!({
             "model": self.route.model,
             "input": input,
-            "tools": tool_specs,
-            "tool_choice": "auto",
             "max_output_tokens": self.route.max_output_tokens,
             "store": false,
         });
+        if !tools.is_empty() {
+            let tool_specs: Vec<Value> = tools
+                .iter()
+                .map(|t| {
+                    json!({
+                        "type": "function",
+                        "name": t.name,
+                        "description": t.description,
+                        "parameters": t.parameters,
+                        "strict": false,
+                    })
+                })
+                .collect();
+            body["tools"] = Value::Array(tool_specs);
+            body["tool_choice"] = json!("auto");
+        }
         if self.route.cache
             && !attempt.drop_cache_hint
             && let Some(cache_key) = &self.cache_key
         {
             body["prompt_cache_key"] = json!(cache_key);
         }
-        if !instructions.is_empty() {
-            body["instructions"] = json!(instructions.join("\n\n"));
+        if !system.is_empty() && !attempt.sent_developer_role {
+            body["instructions"] = json!(system);
         }
-        if !attempt.drop_temperature {
+        let send_temperature = !attempt.drop_temperature;
+        attempt.sent_temperature = Some(send_temperature);
+        if send_temperature {
             body["temperature"] = json!(self.route.temperature);
         }
         let r = &self.route.reasoning;
-        if r.enabled() && !attempt.drop_reasoning {
+        let send_reasoning = r.enabled() && !attempt.drop_reasoning;
+        attempt.sent_reasoning = Some(send_reasoning);
+        if send_reasoning {
             body["reasoning"] = json!({"effort": self.effort(attempt).as_str()});
-            body["include"] = json!(["reasoning.encrypted_content"]);
+            if !attempt.drop_provider_state {
+                body["include"] = json!(["reasoning.encrypted_content"]);
+            }
         }
         let mut headers = vec![
             (
@@ -201,7 +283,7 @@ impl ProtocolAdapter for OpenAiResponsesAdapter {
         ];
         headers.extend(route_headers(&self.route));
         Ok(HttpRequestSpec {
-            url: format!("{}/responses", self.base),
+            url: join_endpoint_url(&self.base, None, "/responses"),
             headers,
             body,
         })
@@ -217,7 +299,46 @@ impl ProtocolAdapter for OpenAiResponsesAdapter {
             attempt.drop_cache_hint = true;
             return Parse::RetrySameSlot("400: retrying without prompt cache hint".into());
         }
-        // reasoning or temperature 400 -> drop the named field, same slot
+        if status == 400 && attempt.sent_developer_role {
+            let lower = body.to_ascii_lowercase();
+            if lower.contains("role")
+                && ["developer", "unexpected", "alternat"]
+                    .iter()
+                    .any(|word| lower.contains(word))
+            {
+                attempt.drop_developer_role = true;
+                return Parse::RetrySameSlot("400: retrying without the developer role".into());
+            }
+        }
+        if status == 400 && attempt.sent_provider_state {
+            let lower = body.to_ascii_lowercase();
+            if !attempt.drop_provider_state
+                && (body.contains("invalid_encrypted_content")
+                    || lower.contains("encrypted content could not be decrypted"))
+            {
+                attempt.drop_provider_state = true;
+                return Parse::RetrySameSlot(
+                    "400: retrying without prior encrypted reasoning items".into(),
+                );
+            }
+            if !attempt.drop_provider_state
+                && !attempt.drop_reasoning_items
+                && lower.contains("without its required following item")
+            {
+                attempt.drop_reasoning_items = true;
+                if let Some((_, rest)) = body.split_once("Item '")
+                    && let Some((id, _)) = rest.split_once('\'')
+                    && id.starts_with("rs_")
+                    && id.len() <= 256
+                {
+                    *self.dangling_id.lock().unwrap() = Some(id.to_owned());
+                }
+                return Parse::RetrySameSlot(
+                    "400: retrying without dangling prior reasoning items".into(),
+                );
+            }
+        }
+        // temperature or reasoning 400 -> drop the named field, same slot
         if let Some(p) = detect_400_fallback(
             status,
             body,
@@ -227,20 +348,20 @@ impl ProtocolAdapter for OpenAiResponsesAdapter {
         ) {
             return p;
         }
-        if status >= 400 {
-            return Parse::Err(ProviderError::Http(format!(
-                "HTTP {status}: {}",
-                crate::text::excerpt_bytes(body, 400)
-            )));
-        }
-        let parsed: Value = match serde_json::from_str(body) {
+        let parsed = match parse_json_response(status, body) {
             Ok(p) => p,
-            Err(e) => {
-                return Parse::Err(ProviderError::Other(format!(
-                    "bad JSON response: {e}: {}",
-                    crate::text::excerpt_bytes(body, 300)
-                )));
-            }
+            Err(err) => return Parse::Err(err),
+        };
+        let usage = Usage {
+            prompt_tokens: parsed["usage"]["input_tokens"].as_u64().unwrap_or(0),
+            completion_tokens: parsed["usage"]["output_tokens"].as_u64().unwrap_or(0),
+            cached_prompt_tokens: parsed["usage"]["input_tokens_details"]["cached_tokens"]
+                .as_u64()
+                .unwrap_or(0),
+            cache_write_tokens: 0,
+            reasoning_tokens: parsed["usage"]["output_tokens_details"]["reasoning_tokens"]
+                .as_u64()
+                .unwrap_or(0),
         };
         let mut text_parts: Vec<String> = vec![];
         let mut calls = vec![];
@@ -263,10 +384,21 @@ impl ProtocolAdapter for OpenAiResponsesAdapter {
                         provider_state.push(item.clone());
                     }
                     Some("function_call") => {
+                        let id = item["call_id"].as_str().unwrap_or("").trim().to_string();
+                        let name = item["name"].as_str().unwrap_or("").trim().to_string();
+                        if id.is_empty() || name.is_empty() {
+                            return Parse::UnusableReply(
+                                ProviderError::Other(
+                                    "malformed function_call in response: missing call_id or name"
+                                        .into(),
+                                ),
+                                usage,
+                            );
+                        }
                         let raw = item["arguments"].as_str().unwrap_or("{}");
                         calls.push(ToolCall {
-                            id: item["call_id"].as_str().unwrap_or("").to_string(),
-                            name: item["name"].as_str().unwrap_or("").to_string(),
+                            id,
+                            name,
                             arguments: serde_json::from_str(raw)
                                 .unwrap_or_else(|_| json!({"_raw": raw})),
                         });
@@ -275,33 +407,29 @@ impl ProtocolAdapter for OpenAiResponsesAdapter {
                 }
             }
         }
+        let has_text = text_parts.iter().any(|t| !t.trim().is_empty());
         if parsed["status"].as_str() == Some("incomplete")
             && parsed["incomplete_details"]["reason"].as_str() == Some("max_output_tokens")
             && calls.is_empty()
-            && text_parts.is_empty()
+            && !has_text
         {
-            return Parse::Err(ProviderError::Other(
-                "output truncated at max_output_tokens with empty output; raise max_output_tokens or lower reasoning effort"
-                    .into(),
-            ));
+            return Parse::UnusableReply(
+                ProviderError::Other(
+                    "output truncated at max_output_tokens with empty output; raise max_output_tokens or lower reasoning effort"
+                        .into(),
+                ),
+                usage,
+            );
         }
-        if calls.is_empty() && text_parts.is_empty() {
-            return Parse::Err(ProviderError::Other(format!(
-                "no usable output items in response: {}",
-                crate::text::excerpt_bytes(&parsed.to_string(), 500)
-            )));
+        if calls.is_empty() && !has_text {
+            return Parse::ErrWithUsage(
+                ProviderError::Other(format!(
+                    "no usable output items in response: {}",
+                    crate::text::excerpt_bytes(&parsed.to_string(), 500)
+                )),
+                usage,
+            );
         }
-        let usage = Usage {
-            prompt_tokens: parsed["usage"]["input_tokens"].as_u64().unwrap_or(0),
-            completion_tokens: parsed["usage"]["output_tokens"].as_u64().unwrap_or(0),
-            cached_prompt_tokens: parsed["usage"]["input_tokens_details"]["cached_tokens"]
-                .as_u64()
-                .unwrap_or(0),
-            cache_write_tokens: 0,
-            reasoning_tokens: parsed["usage"]["output_tokens_details"]["reasoning_tokens"]
-                .as_u64()
-                .unwrap_or(0),
-        };
         Parse::Ok(
             ChatMessage {
                 role: Role::Assistant,

@@ -8,6 +8,9 @@ export interface Session {
   authenticated: boolean;
   user?: { login: string; avatar_url: string };
   csrf?: string;
+  version?: string;
+  app_name?: string;
+  app_slug?: string;
   setup: { stage: SetupStage; public_url: string; authorized: boolean };
 }
 export interface JobSummary {
@@ -26,6 +29,7 @@ export interface JobSummary {
   trigger:
     'mention' | 'auto' | 'manual' | 'rerun' | 'webhook' | 'reconcile' | 'tracking' | 'pull_request';
   mode: ReviewMode;
+  preset?: string;
   status: JobStatus;
   reason?: string;
   findings: { total: number; high: number; medium: number; low: number; carried?: number };
@@ -165,7 +169,7 @@ export interface Overview {
   health: {
     github: { ok: boolean; error?: string };
     models: { role: string; model: string; ok?: boolean; checked_at?: string; error?: string }[];
-    vera: { enabled: boolean; version: string };
+    vera: { enabled: boolean; version: string | null };
   };
   queue: { running: JobSummary[]; queued: JobSummary[] };
   last_24h: OverviewWindow;
@@ -181,6 +185,7 @@ export interface Repository extends RepositoryGuidanceSummary {
   mode: ReviewMode;
   trigger_override: Trigger | null;
   mode_override: ReviewMode | null;
+  preset_override: string | null;
   has_override: boolean;
   pushed_at?: string;
   open_prs?: number;
@@ -321,9 +326,14 @@ export interface ServerSettings {
   allowed_owners: string[];
   default_trigger: Trigger;
   default_mode: ReviewMode;
+  default_preset?: string | null;
   repos: Record<
     string,
-    { trigger?: Trigger | null; mode?: ReviewMode | null } & RepoGuidanceSettings
+    {
+      trigger?: Trigger | null;
+      mode?: ReviewMode | null;
+      preset?: string | null;
+    } & RepoGuidanceSettings
   >;
   review_drafts: boolean;
   index_on_push: boolean;
@@ -361,11 +371,31 @@ export interface Secret {
   source: 'dashboard' | 'environment' | 'missing';
   environment: boolean;
 }
+export type ServerSettingsUpdate = Pick<
+  ServerSettings,
+  | 'admins'
+  | 'allowed_owners'
+  | 'default_trigger'
+  | 'default_mode'
+  | 'default_preset'
+  | 'review_drafts'
+  | 'index_on_push'
+  | 'skip_authors'
+>;
+
 export interface Settings {
   yaml: string;
   server: ServerSettings;
+  effective_allowed_owners?: string[];
+  env_allowed_owners?: string[];
   secrets: Secret[];
   referenced_env: string[];
+}
+export interface ModelPresets {
+  presets: string[];
+  default: string;
+  // Repositories with a preset of their own.
+  repos: Record<string, string>;
 }
 export interface TestResult {
   ok: boolean;
@@ -518,6 +548,8 @@ export interface FixRecord {
       deletions: number;
     }[];
     bytes: number;
+    sha256?: string;
+    redacted?: boolean;
     warnings: string[];
     errors: string[];
   } | null;
@@ -560,6 +592,8 @@ export interface FixDetail {
   delivery: FixCapability[];
   actions: Record<FixAction, boolean>;
   reasons: Partial<Record<FixAction, string>>;
+  /** Policy and request allow automatic draft-PR publication; absent on older servers. */
+  auto_publish_draft_pr?: boolean;
 }
 export interface FixPlan {
   job: JobSummary;
@@ -567,6 +601,7 @@ export interface FixPlan {
   execution_enabled: boolean;
   consent_required: boolean;
   confirm_required: boolean;
+  auto_publish_draft_pr?: boolean;
   sandbox: SandboxStatus;
   limits: FixLimits;
   estimate: { max_model_requests: number; max_seconds: number; attempts: number };

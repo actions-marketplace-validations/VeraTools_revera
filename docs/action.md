@@ -2,7 +2,7 @@
 
 Run Revera in one repository without hosting a server. The Action installs
 the binaries, reviews pull requests and posts accepted findings using the
-workflow's GitHub token. It supports Linux x86_64 runners.
+workflow's GitHub token. It supports Linux x86_64 and arm64 runners.
 
 For a dashboard and mention commands, use the [self-hosted GitHub App](server.md).
 
@@ -52,10 +52,13 @@ For a dashboard and mention commands, use the [self-hosted GitHub App](server.md
 4. Merge both files into the default branch, then open a PR from a branch
    in the repository. Review configuration comes from the PR's base commit,
    so a PR cannot change the endpoints or credential names its own review uses.
+   If you add the files through a PR, the check on that PR fails because the
+   base has no `revera.yaml` yet. Later PRs work.
 
 Keep the explicit head checkout: GitHub's default merge ref is not the tree
-Revera reviews. Findings are posted inline when they sit on diff lines;
-other accepted findings go in the managed summary. Later pushes update the
+Revera reviews. Findings are posted inline when they sit on diff lines and
+meet `review.inline_min_severity` (default `medium`); other accepted findings
+go in the managed summary. Later pushes update the
 same review state without duplicating still-open findings.
 
 A complete review with accepted or carried findings also has a collapsed **Fix with
@@ -74,11 +77,12 @@ through `env:` using the names in your configuration.
 |---|---|---|
 | `config` | `revera.yaml` | Configuration path |
 | `profile` | none | Named profile, including built-in `quick` and `deep` |
+| `model-preset` | none | Entry of [`model_presets`](configuration.md#model_presets) to use instead of `models` |
 | `strategy` | from configuration | Override `baseline`, `delegated` or `panel` |
 | `publish` | `comment` | `dry-run` prints the plan without posting |
 | `fail-on` | `failed` | `failed`, `partial` or `never` |
 | `revera-version` | pinned to the Action release | Revera binary to install |
-| `vera-version` | `2.4.1` | Vera binary to install; skipped when retrieval is off |
+| `vera-version` | `3.1.0` | Vera binary to install; skipped when retrieval is off |
 | `github-token` | `${{ github.token }}` | Token for PR data and comments |
 | `cache` | `true` | Cache the Vera index between runs |
 
@@ -90,8 +94,8 @@ with:
   fail-on: partial
 ```
 
-Built-in Quick and Deep scale from your configured budget without changing
-validation or strategy. A custom profile named `quick` or `deep` replaces that
+Built-in Quick and Deep scale from your configured budget while keeping
+validation on; Deep also switches a baseline review to a five-lane panel. A custom profile named `quick` or `deep` replaces that
 built-in; other custom names leave both built-ins available. See
 [profile settings](configuration.md#profiles) and
 [strategy behavior](how-it-works.md#strategies).
@@ -102,12 +106,20 @@ built-in; other custom names leave both built-ins available. See
 |---|---|---|
 | `0` | `complete` | Every stage finished; zero findings means nothing was found |
 | `2` | `partial` | Some work was not checked; zero findings is not a clean verdict |
-| other | `failed` | Configuration/setup error or crash; no trustworthy report |
+| `1` | `failed` | No model call succeeded; the report says why |
+| other, or `1` without a report | `failed` | Configuration/setup error or crash; no trustworthy report |
 
 `findings` is the accepted finding count, or zero when no trustworthy report
 exists. `report-path` points to the JSON report and is empty for index-only
 runs or failures before a report was written. A missing or invalid review
 report is treated as `failed`.
+
+A review fails when it called a model and no call succeeded: a wrong API key,
+model or endpoint, an outage, or every request timing out. The step summary and
+report give the reason, and so does the PR comment with `publish: comment`.
+`findings` is zero, findings from earlier reviews are kept, and the next run
+reviews again. An incomplete review is still `partial` if any call succeeded or
+none was made, as for a skipped fork.
 
 `fail-on: failed` fails the step only on failure. `partial` also fails it on
 incomplete work. `never` leaves the step successful for these review outcomes;
@@ -131,7 +143,7 @@ The checkout above also works on push: the empty PR head expression falls
 back to the pushed commit. Later PRs into `main` restore that index.
 
 `schedule` and `workflow_dispatch` also index the checked-out commit. These
-runs need embedding credentials and any variables referenced by the config.
+runs need embedding credentials (for `backend: api`) and any variables referenced by the config.
 They report `complete` or `failed`, with no findings or report. With Vera
 disabled, indexing does nothing. Other events are rejected.
 

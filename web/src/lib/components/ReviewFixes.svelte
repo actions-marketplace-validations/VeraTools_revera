@@ -9,7 +9,9 @@
   let fixes = $state<FixSummary[]>([]);
   let error = $state('');
   let generation = 0;
-  const liveFix = $derived($live.fix?.review_job === job.id ? $live.fix : undefined);
+  const liveFix = $derived(live.fix?.review_job === job.id ? live.fix : undefined);
+  let seenLiveFix = live.fix;
+  let seenResync = live.resync;
   async function load(id: string) {
     const current = ++generation;
     try {
@@ -27,7 +29,13 @@
     untrack(() => void load(id));
   });
   $effect(() => {
-    if (liveFix) untrack(() => void load(job.id));
+    const event = liveFix;
+    const resync = live.resync;
+    if ((event && event !== seenLiveFix) || resync !== seenResync) {
+      seenLiveFix = event;
+      seenResync = resync;
+      untrack(() => void load(job.id));
+    }
   });
 </script>
 
@@ -36,14 +44,16 @@
     <h3>Fix requests</h3>
     {#if job.kind === 'review' && job.status === 'complete' && actionable > 0}<a
         class="button"
-        href={`/fixes/new?job=${encodeURIComponent(job.id)}`}>Fix with Revera</a
+        href={`/fixes/new?job=${encodeURIComponent(job.id)}`}
       >
+        Fix with Revera
+      </a>
       <p class="helper">
         Preview first. Generating a fix never grants permission to publish it.
       </p>{/if}
     {#if error}<Notice message={error} retry={() => load(job.id)} />{/if}
     {#if fixes.length}<ul>
-        {#each fixes as fix}<li>
+        {#each fixes as fix (fix.id)}<li>
             <a href={`/fixes/${fix.id}`} class="text-link">{fix.id}</a><FixStatus
               state={fix.state}
             />

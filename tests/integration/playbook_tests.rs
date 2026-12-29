@@ -451,7 +451,14 @@ async fn queued_lanes_respect_investigation_deadline(strategy: &str, seconds: u6
             .all(|p| p.start_ms + p.duration_ms < investigation_ms + 800),
         "lanes must leave the validation reserve untouched: {lanes:?}"
     );
-    assert_eq!(report.status, revera::report::RunStatus::Partial);
+    // every panel scout call is cancelled, so no call succeeds; the
+    // delegated lead's plan answered
+    let expected = if strategy == "panel" {
+        revera::report::RunStatus::Failed
+    } else {
+        revera::report::RunStatus::Partial
+    };
+    assert_eq!(report.status, expected);
     // A running lane must have passed admission before the investigation
     // cutoff, even if the runtime resumes its timeout late.
     assert!(
@@ -601,6 +608,36 @@ async fn dedup_uses_post_validation_time_but_preserves_finalization_margin() {
     );
     assert!(findings.iter().all(|f| f.duplicate_of.is_none()));
     assert!(prep.partial_reasons.is_empty());
+}
+
+#[tokio::test]
+async fn exhausted_investigation_cannot_be_reused_as_a_clean_review() {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .respond_with(terminal(
+            "submit_findings",
+            json!({"findings":[],"coverage":"checked"}),
+        ))
+        .mount(&server)
+        .await;
+    for strategy in ["baseline", "panel", "delegated"] {
+        let (_dir, req) = fixture();
+        let mut cfg = config(&server.uri(), strategy);
+        if strategy == "baseline" {
+            cfg.budget.agent_max_seconds = 0;
+        } else {
+            cfg.budget.run_max_seconds = 0;
+        }
+        let (report, state) = revera::pipeline::run(&cfg, &req).await.unwrap();
+        assert_eq!(
+            report.status,
+            revera::report::RunStatus::Partial,
+            "{strategy}"
+        );
+        assert_eq!(state.last_status, Some(revera::report::RunStatus::Partial));
+        assert!(!state.can_reuse(&state.review_key));
+    }
+    assert_eq!(server.received_requests().await.unwrap().len(), 1);
 }
 
 #[tokio::test]
